@@ -7,7 +7,8 @@
 //! EnableSharing public -> private konfigurasi segar per
 //! panggilan. Gagal 0x80040201 -> fallback attempt persis 30.1
 //! di bawah + recovery v2. Jalur yang dipakai dicatat log.
-//! Attempt fallback persis aplikasi hotspot lama (//! pefile+capstone, EnableICS 0x6328CC / EnableSharingOne
+//! Attempt fallback persis MyPublicWiFi 30.1 (koreksi bedah Neon
+//! pefile+capstone, EnableICS 0x6328CC / EnableSharingOne
 //! 0x632698; hipotesis varian A/B private-dulu-tanpa-registry
 //! SALAH dan dibatalkan): reset Public/PrivateIndex -1/-1
 //! SEBELUM DisableSharing semua, tulis Public/PrivateIndex
@@ -21,7 +22,7 @@
 //!
 //! Semua panggilan COM HNetCfg (enumerasi, enable/disable sharing)
 //! dan WMI HomeNet jalan di thread STA khusus dengan message pump,
-//! menyamai aplikasi hotspot lama yang memanggil ICS dari thread GUI STA
+//! menyamai MyPublicWiFi 30.1 yang memanggil ICS dari thread GUI STA
 //! ber-pump (bedah-ics-30.1-report.md). Sebelumnya worker STA tanpa
 //! pump; EnableSharing(public) gagal 0x80040201 berulang dari app
 //! padahal ncpa.cpl manual berhasil. Recovery 0x80040201: reset flag
@@ -149,7 +150,7 @@ fn pump_sleep(duration: Duration) {
 }
 
 /// Jalankan `f` di thread STA khusus dengan message pump, menyamai
-/// apartment aplikasi hotspot lama (OleInitialize di thread GUI ber-pump).
+/// apartment MyPublicWiFi 30.1 (OleInitialize di thread GUI ber-pump).
 /// COM diinisialisasi dan dibongkar seimbang di thread itu; objek
 /// COM tidak boleh keluar dari `f` (hasilnya data polos). Pemanggil
 /// (GUI maupun worker) hanya menunggu di channel dengan timeout —
@@ -1447,7 +1448,7 @@ fn attempt_ncpa_on_sta(
     // Observasi mentah, bukan active_sharing ketat: koneksi lain
     // SharingEnabled=true di luar pasangan target — termasuk
     // ghost tak terpetakan/jenis tak dikenal — tetap harus
-    // di-DisableSharing (koreksi wajib audit), bukan jadi
+    // di-DisableSharing (koreksi wajib audit Neon), bukan jadi
     // error yang memblokir attempt.
     let observations = match sharing_observations(&mgr, &conns) {
         Ok(observations) => observations,
@@ -1563,7 +1564,7 @@ fn attempt_ncpa_on_sta(
 }
 
 /// Satu percobaan pasang ICS di thread STA+pump, urutan persis
-/// 30.1 (koreksi audit EnableICS 0x6328CC): reset
+/// 30.1 (koreksi bedah Neon EnableICS 0x6328CC): reset
 /// Public/PrivateIndex -1/-1 SEBELUM DisableSharing semua,
 /// bersihkan IP sisa Router Mode di adapter private, tulis
 /// Public/PrivateIndex (KEY_WOW64_64KEY) + verifikasi baca
@@ -1619,7 +1620,7 @@ fn attempt_enable_sharing_on_sta(
     };
 
     // Reset Public/PrivateIndex -1/-1 SEBELUM DisableSharing
-    // semua (30.1 persis; koreksi audit). Kegagalan reset
+    // semua (30.1 persis; koreksi bedah Neon). Kegagalan reset
     // membatalkan attempt sebelum sharing lama disentuh.
     if let Err(e) = reg_write_dword("PublicIndex", ICS_INDEX_RESET)
         .and_then(|()| reg_write_dword("PrivateIndex", ICS_INDEX_RESET))

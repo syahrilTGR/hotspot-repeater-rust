@@ -222,7 +222,7 @@ impl WlanHostedNetwork for WinWlan {
 
     fn enable(&mut self) -> Result<(), WinError> {
         let handle = self.ensure_open()?;
-        // BOOL TRUE sebagai -1, persis nilai teramati di dokumentasi perilaku.
+        // BOOL TRUE sebagai -1, persis nilai teramati di laporan RE.
         let enable: i32 = -1;
         let mut reason = WLAN_HOSTED_NETWORK_REASON::default();
         let rc = unsafe {
@@ -247,7 +247,7 @@ impl WlanHostedNetwork for WinWlan {
     fn set_key(&mut self, passphrase: &str) -> Result<(), WinError> {
         let handle = self.ensure_open()?;
         let mut reason = WLAN_HOSTED_NETWORK_REASON::default();
-        // bIsPassPhrase=TRUE, bPersistent=TRUE (dokumentasi perilaku): passphrase
+        // bIsPassPhrase=TRUE, bPersistent=TRUE (laporan RE): passphrase
         // tersimpan di profil hosted network Windows. Buffer wajib
         // passphrase + terminating NUL supaya dwKeyLength (diturunkan
         // crate windows dari panjang slice) = len+1 di range 9-64;
@@ -381,7 +381,7 @@ impl WinWlan {
 
 /// Pemulihan adapter virtual yang absen dari enumerasi (disabled/
 /// hidden) lewat PowerShell
-/// `Enable-NetAdapter` (jalur dokumentasi perilaku; tidak ada API user-space
+/// `Enable-NetAdapter` (jalur laporan RE; tidak ada API user-space
 /// langsung yang setara tanpa SetupAPI/INetCfg yang jauh lebih rumit).
 /// Dicocokkan per GUID adapter dari QueryStatus, fallback deskripsi
 /// "Hosted" untuk adapter hidden yang belum terenumerasi

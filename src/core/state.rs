@@ -156,6 +156,84 @@ pub fn stop_is_router(
     }
 }
 
+/// Hotspot nyangkut tanpa internet sesudah app restart/pindah
+/// lokasi: radio Hosted Network masih Started, tapi runtime
+/// Router (DHCP/DNS/NAT) milik proses lama sudah mati, jadi
+/// klien tersambung tanpa internet dan GUI mengira masih aktif.
+/// Pulihkan otomatis Stop+Start bersih HANYA bila ada bukti itu
+/// hotspot kita: state persisten `running=true` mode Router.
+/// Radio aktif tanpa bukti itu (mis. MyPublicWiFi ori) tidak
+/// disentuh. Mode ICS tidak orphan: sharing hidup di service
+/// Windows, selamat restart app. Runtime Router yang hidup di
+/// proses ini juga bukan orphan.
+pub fn orphan_recovery_needed(
+    hotspot_active: bool,
+    persisted_running: bool,
+    persisted_mode: Option<Mode>,
+    has_router_runtime: bool,
+) -> bool {
+    hotspot_active
+        && persisted_running
+        && persisted_mode == Some(Mode::Router)
+        && !has_router_runtime
+}
+
+/// Jenis pemulihan otomatis saat launch. Dua pola setengah jadi
+/// dari lapangan 31 Des, keduanya bukti state kita menuntut
+/// hotspot nyala tapi runtime proses ini tidak memilikinya:
+/// radio Started tanpa runtime (orphan, klien stuck IP), dan
+/// radio mati padahal state `running=true` (deploy membunuh
+/// proses + `netsh stop`, reboot, crash: GUI launch idle dan
+/// hotspot tidak pernah nyala sampai klik Start manual).
+/// Radio mati hanya dipulihkan bila config `auto_start_hotspot`
+/// meminta; Stop/Keluar bersih menghapus state running, jadi
+/// hotspot yang sengaja dimatikan tidak dinyalakan lagi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryKind {
+    /// Radio Started, runtime mati: Stop+Start bersih.
+    OrphanRadio,
+    /// Radio mati, state running, auto_start: Start bersih.
+    RadioOff,
+}
+
+pub fn recovery_needed(
+    hotspot_active: bool,
+    persisted_running: bool,
+    persisted_mode: Option<Mode>,
+    has_router_runtime: bool,
+    auto_start_hotspot: bool,
+) -> Option<RecoveryKind> {
+    if has_router_runtime
+        || !persisted_running
+        || persisted_mode != Some(Mode::Router)
+    {
+        return None;
+    }
+    if hotspot_active {
+        Some(RecoveryKind::OrphanRadio)
+    } else if auto_start_hotspot {
+        Some(RecoveryKind::RadioOff)
+    } else {
+        None
+    }
+}
+
+/// Tombol Start/Stop terkunci selama ada orkestrasi yang belum
+/// selesai: snapshot pertama belum datang (pemulihan orphan
+/// launch bisa sedang berjalan di worker sebelum snapshot
+/// pertama terkirim), perintah Start/Stop manual sedang jalan
+/// (busy), atau pemulihan orphan otomatis berjalan/menunggu
+/// retry. Klik di tengah jalan hanya mengantre perintah yang
+/// bertabrakan dengan pemulihan (double Start, Stop membatalkan
+/// pemulihan), jadi kedua tombol nonaktif sampai selesai.
+pub fn start_stop_locked(
+    have_snapshot: bool,
+    command_busy: bool,
+    recovering: bool,
+) -> bool {
+    !have_snapshot || command_busy || recovering
+}
+
 /// Format timestamp log dari komponen waktu lokal:
 /// `2026-12-30 19:05:07`. Murni, diuji di Linux; komponen lokal
 /// diambil pemanggil Windows lewat GetLocalTime.
@@ -355,17 +433,29 @@ pub fn acquire_decision(acquired: bool, handoff: bool, attempt: u32, max_attempt
 /// boleh tumbuh tanpa batas di disk laptop uji.
 pub const LOG_MAX_BYTES: u64 = 1_000_000;
 
-/// Penulis log file append-only dengan timestamp per baris.
+/// Penulis log file append-only dengan timestamp + PID per baris.
 /// Kegagalan menulis log tidak pernah menggagalkan operasi hotspot:
 /// pemanggil menerima `Err` untuk ditampilkan, bukan panic.
+///
+/// Baris ditulis sebagai SATU `write_all` di bawah kunci bersama
+/// antar-clone: sebelumnya `writeln!` tanpa kunci dari thread
+/// worker/DHCP/NAT (dan kadang dua proses) saling menyela di
+/// tengah baris — log lapangan 31 Des penuh baris garbled
+/// `[[[2026-...` dan baris kunci (GUI mulai instance kedua)
+/// hilang, sehingga proses ganda tidak bisa dibuktikan dari log.
+/// Tag PID membuat dua proses/runtime langsung terlihat.
 #[derive(Debug, Clone)]
 pub struct Logger {
     path: PathBuf,
+    lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl Logger {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -379,13 +469,17 @@ impl Logger {
                     .map_err(|e| format!("gagal membuat folder log: {e}"))?;
             }
         }
+        // Kunci selama rotasi + tulis: rotasi thread lain tidak
+        // boleh me-rename file di tengah penulisan baris ini.
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.rotate_if_needed();
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("gagal membuka log {}: {e}", self.path.display()))?;
-        writeln!(file, "[{timestamp}] {message}")
+        let line = format!("[{timestamp}] [pid {}] {message}\n", std::process::id());
+        file.write_all(line.as_bytes())
             .map_err(|e| format!("gagal menulis log: {e}"))
     }
 
@@ -561,8 +655,8 @@ mod tests {
     #[test]
     fn app_data_dir_prefers_appdata() {
         assert_eq!(
-            app_data_dir(Some(r"C:\Users\Contoh\AppData\Roaming"), Some("/home/x")),
-            PathBuf::from(r"C:\Users\Contoh\AppData\Roaming").join("HotspotRepeater")
+            app_data_dir(Some(r"C:\Users\Syahril\AppData\Roaming"), Some("/home/x")),
+            PathBuf::from(r"C:\Users\Syahril\AppData\Roaming").join("HotspotRepeater")
         );
         assert_eq!(
             app_data_dir(None, Some("/home/x")),
@@ -605,6 +699,71 @@ mod tests {
         assert!(stop_is_router(Mode::Router, None, false, None));
         assert!(!stop_is_router(Mode::Router, None, false, Some((1, 2))));
         assert!(!stop_is_router(Mode::Ics, None, false, None));
+    }
+
+    #[test]
+    fn orphan_recovery_decision() {
+        // Kasus nyangkut: radio Started, state kita running
+        // Router, runtime proses ini tidak ada -> pulihkan.
+        assert!(orphan_recovery_needed(true, true, Some(Mode::Router), false));
+        // Runtime hidup di proses ini: sehat, jangan restart.
+        assert!(!orphan_recovery_needed(true, true, Some(Mode::Router), true));
+        // Radio mati: bukan nyangkut (auto-start yang menangani).
+        assert!(!orphan_recovery_needed(false, true, Some(Mode::Router), false));
+        // Tanpa bukti state kita (mis. MyPublicWiFi ori): jangan sentuh.
+        assert!(!orphan_recovery_needed(true, false, Some(Mode::Router), false));
+        assert!(!orphan_recovery_needed(true, true, None, false));
+        // ICS selamat restart app lewat service Windows.
+        assert!(!orphan_recovery_needed(true, true, Some(Mode::Ics), false));
+    }
+
+    #[test]
+    fn recovery_decision_covers_radio_off() {
+        use RecoveryKind::*;
+        // Radio nyangkut: pulihkan walau auto_start mati.
+        assert_eq!(
+            recovery_needed(true, true, Some(Mode::Router), false, false),
+            Some(OrphanRadio)
+        );
+        // Radio mati + state running + auto_start: Start bersih
+        // (pola deploy/reboot, GUI tidak boleh idle).
+        assert_eq!(
+            recovery_needed(false, true, Some(Mode::Router), false, true),
+            Some(RadioOff)
+        );
+        // Radio mati tanpa auto_start: hormati config.
+        assert_eq!(
+            recovery_needed(false, true, Some(Mode::Router), false, false),
+            None
+        );
+        // Stop bersih menghapus running: tidak dinyalakan lagi.
+        assert_eq!(
+            recovery_needed(false, false, Some(Mode::Router), false, true),
+            None
+        );
+        // Runtime hidup / mode ICS / tanpa bukti state: jangan sentuh.
+        assert_eq!(
+            recovery_needed(true, true, Some(Mode::Router), true, true),
+            None
+        );
+        assert_eq!(
+            recovery_needed(false, true, Some(Mode::Ics), false, true),
+            None
+        );
+        assert_eq!(recovery_needed(false, true, None, false, true), None);
+    }
+
+    #[test]
+    fn start_stop_locked_during_recovery() {
+        // Snapshot pertama belum datang: pemulihan orphan launch
+        // bisa sedang berjalan di worker, tombol harus terkunci.
+        assert!(start_stop_locked(false, false, false));
+        // Perintah Start/Stop manual sedang jalan (busy).
+        assert!(start_stop_locked(true, true, false));
+        // Pemulihan orphan otomatis berjalan/menunggu retry.
+        assert!(start_stop_locked(true, false, true));
+        // Keadaan normal sesudah snapshot: tombol bebas.
+        assert!(!start_stop_locked(true, false, false));
     }
 
     #[test]
@@ -738,10 +897,49 @@ mod tests {
         logger.log_at("2026-12-30 19:05:07", "start mulai").unwrap();
         logger.log_at("2026-12-30 19:05:12", "start sukses").unwrap();
         let text = std::fs::read_to_string(logger.path()).unwrap();
+        let pid = std::process::id();
         assert_eq!(
             text,
-            "[2026-12-30 19:05:07] start mulai\n[2026-12-30 19:05:12] start sukses\n"
+            format!(
+                "[2026-12-30 19:05:07] [pid {pid}] start mulai\n\
+                 [2026-12-30 19:05:12] [pid {pid}] start sukses\n"
+            )
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logger_concurrent_lines_stay_intact() {
+        // Thread worker/DHCP/NAT menulis bersamaan: tiap baris
+        // harus utuh, tidak saling menyela di tengah (log garbled
+        // lapangan 31 Des menghilangkan bukti proses ganda).
+        let dir = temp_dir("log-concurrent");
+        let logger = Logger::new(dir.join("hotspot.log"));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let logger = logger.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    logger
+                        .log_at("2026-12-31 06:00:00", &format!("thread-{t} baris-{i}"))
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(logger.path()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 400);
+        for line in lines {
+            assert!(
+                line.starts_with("[2026-12-31 06:00:00] [pid ")
+                    && line.contains("] thread-")
+                    && line.contains(" baris-"),
+                "baris garbled: {line}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -45,7 +45,6 @@ mod imp {
     use super::{build_create_args, build_delete_args, build_query_args};
     use crate::core::hotspot::WinError;
     use std::path::Path;
-    use std::process::Command;
 
     struct SchtasksOutput {
         success: bool,
@@ -57,9 +56,7 @@ mod imp {
     /// exit code non-nol dikembalikan sebagai data, karena untuk
     /// /Query itu berarti "task tidak ada", bukan kegagalan.
     fn run_schtasks(args: &[String]) -> Result<SchtasksOutput, WinError> {
-        let output = Command::new("schtasks.exe")
-            .args(args)
-            .output()
+        let output = crate::win::run_quiet("schtasks.exe", args.iter())
             .map_err(|e| {
                 WinError::new(
                     "autostart (schtasks)",

@@ -1,4 +1,4 @@
-//! Anti-sleep + WLAN power saving (Gelombang 1).
+//! Anti-sleep + WLAN power saving (Gelombang 1 Neon).
 //!
 //! SetThreadExecutionState bersifat per-thread: guard dibuat dan
 //! di-drop di thread worker pemilik Service yang sama dengan
@@ -54,9 +54,7 @@ pub fn disable_wlan_power_saving() -> Result<(), WinError> {
 }
 
 fn run_powercfg(args: &[&str]) -> Result<(), WinError> {
-    let out = std::process::Command::new("powercfg")
-        .args(args)
-        .output()
+    let out = super::run_quiet("powercfg", args.iter().copied())
         .map_err(|e| WinError::new("WLAN power saving", 0, e.to_string()))?;
     if out.status.success() {
         Ok(())

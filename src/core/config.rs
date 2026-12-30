@@ -93,6 +93,9 @@ pub struct Config {
     pub wlan_power_saving_off: bool,
     /// Notifikasi tray saat MAC baru dapat lease.
     pub notify_new_client: bool,
+    /// Reboot otomatis bila upstream putus melewati ambang
+    /// watchdog (cooldown anti-loop tetap berlaku).
+    pub auto_reboot: bool,
     pub net: RouterNet,
 }
 
@@ -111,6 +114,7 @@ impl Default for Config {
             anti_sleep: true,
             wlan_power_saving_off: true,
             notify_new_client: true,
+            auto_reboot: true,
             net: RouterNet::default(),
         }
     }
@@ -212,6 +216,7 @@ mod tests {
             anti_sleep: false,
             wlan_power_saving_off: false,
             notify_new_client: false,
+            auto_reboot: false,
             net: RouterNet::default(),
         };
         cfg.save(&path).unwrap();
@@ -264,6 +269,15 @@ mod tests {
         assert!(cfg.autostart);
         assert!(cfg.auto_start_hotspot);
         cleanup(&path);
+    }
+
+    #[test]
+    fn auto_reboot_default_on_old_config() {
+        assert!(Config::default().auto_reboot);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.auto_reboot);
+        let cfg: Config = serde_json::from_str(r#"{"auto_reboot":false}"#).unwrap();
+        assert!(!cfg.auto_reboot);
     }
 
     #[test]

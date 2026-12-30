@@ -15,9 +15,12 @@
 //! tray membangunkan UI dengan `PostMessageW(WM_APP_WAKE)`.
 
 use crate::core::config::{Config, Language, Mode, RouterNet};
+use crate::core::control::{ControlRequest, ControlResponse, Health};
 use crate::core::clients::{format_bytes, format_mac};
 use crate::core::i18n::{strings, Strings};
-use crate::core::state::{validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS};
+use crate::core::state::{
+    start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS,
+};
 use crate::service::{Service, Snapshot};
 use crate::win::{
     acquire_single_instance_retry, focus_existing_window, is_admin, local_timestamp,
@@ -126,6 +129,7 @@ const IDC_QR: i32 = 1027;
 const IDC_ANTI_SLEEP: i32 = 1028;
 const IDC_WLAN_PS: i32 = 1029;
 const IDC_NOTIFY: i32 = 1030;
+const IDC_AUTO_REBOOT: i32 = 1130;
 const IDC_PAUSE: i32 = 1031;
 const IDC_SETTINGS: i32 = 1032;
 const IDC_SETTINGS_CLOSE: i32 = 1033;
@@ -196,9 +200,14 @@ fn make_font(point_size: i32, bold: bool, dpi: u32) -> HFONT {
 enum Command {
     Start(Config),
     Stop,
+    /// Perintah CLI lewat named pipe kontrol: dijalankan worker
+    /// pemilik runtime yang sama dengan tombol GUI, balasan
+    /// dikirim sesudah selesai (bukan fire-and-forget).
+    Control(ControlRequest, Sender<ControlResponse>),
     SetAutostart(bool),
     SetBlacklist(Vec<String>),
     SetPaused(Vec<String>),
+    SetAutoReboot(bool),
     Shutdown,
 }
 
@@ -217,6 +226,13 @@ enum CommandKind {
 enum WorkerEvent {
     Snapshot(Snapshot),
     CommandDone(CommandKind),
+    /// Pemulihan orphan otomatis mulai berjalan di worker
+    /// (sebelum Stop+Start memblokir): GUI mengunci Start/Stop
+    /// sampai snapshot berikutnya menyatakan pemulihan selesai.
+    Recovering,
+    /// CLI `quit`: worker sudah Stop bersih, GUI tutup sekarang
+    /// (deploy bisa menukar exe sesudah proses benar-benar keluar).
+    QuitRequested,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -237,15 +253,79 @@ fn make_wake(hwnd_slot: Arc<AtomicIsize>) -> Wake {
     })
 }
 
+/// Jalankan satu perintah kontrol CLI di worker. Start/Restart
+/// memakai config tersimpan (CLI boleh memperbaruinya dulu);
+/// balasan OK hanya bila keadaan akhir terbukti sesuai perintah
+/// (start = sehat, stop/quit = radio mati), bukan sekadar API
+/// tidak error.
+fn run_control(
+    service: &mut Service,
+    config_path: &std::path::Path,
+    request: ControlRequest,
+) -> ControlResponse {
+    let start_from_config = |service: &mut Service| -> Result<(), String> {
+        let cfg = Config::load(config_path).map_err(|e| e.to_string())?;
+        service.start(&cfg).map_err(|e| e.to_string())
+    };
+    // Start saat sudah sehat adalah no-op sukses: start kedua
+    // membuat runtime baru selagi runtime lama belum di-drop
+    // (DHCP/NAT ganda sesaat, pola setengah jadi yang dicegah).
+    if request == ControlRequest::Start {
+        let (health, summary) = service.status_summary();
+        if health == Health::Healthy {
+            return ControlResponse::ok(summary);
+        }
+    }
+    let result: Result<(), String> = match request {
+        ControlRequest::Start => start_from_config(service),
+        ControlRequest::Stop | ControlRequest::Quit => {
+            service.stop().map_err(|e| e.to_string())
+        }
+        ControlRequest::Restart => service
+            .stop()
+            .map_err(|e| e.to_string())
+            .and_then(|()| start_from_config(service)),
+        ControlRequest::Status => Ok(()),
+    };
+    let (health, summary) = service.status_summary();
+    match result {
+        Err(e) => ControlResponse::err(format!("{e} | {summary}")),
+        Ok(()) => match request {
+            ControlRequest::Start | ControlRequest::Restart
+                if health != Health::Healthy =>
+            {
+                ControlResponse::err(format!(
+                    "start selesai tapi hotspot tidak sehat | {summary}"
+                ))
+            }
+            ControlRequest::Stop | ControlRequest::Quit
+                if health == Health::Healthy =>
+            {
+                ControlResponse::err(format!(
+                    "stop selesai tapi hotspot masih sehat jalan | {summary}"
+                ))
+            }
+            _ => ControlResponse::ok(summary),
+        },
+    }
+}
+
 fn worker_loop(
     paths: AppPaths,
     cmd_rx: Receiver<Command>,
     snap_tx: Sender<WorkerEvent>,
     wake: Wake,
 ) {
+    let config_path = paths.config.clone();
     let mut service = Service::new(paths);
     let send_snapshot = |service: &mut Service| {
-        let _ = snap_tx.send(WorkerEvent::Snapshot(service.snapshot()));
+        let snap_tx_notice = snap_tx.clone();
+        let wake_notice = wake.clone();
+        let snapshot = service.snapshot_with_recovery_notice(&mut || {
+            let _ = snap_tx_notice.send(WorkerEvent::Recovering);
+            wake_notice();
+        });
+        let _ = snap_tx.send(WorkerEvent::Snapshot(snapshot));
         wake();
     };
     let send_done = |kind: CommandKind| {
@@ -268,6 +348,17 @@ fn worker_loop(
                 send_snapshot(&mut service);
                 send_done(CommandKind::Stop);
             }
+            Ok(Command::Control(request, reply)) => {
+                let response = run_control(&mut service, &config_path, request);
+                let quit = request == ControlRequest::Quit && response.ok;
+                send_snapshot(&mut service);
+                let _ = reply.send(response);
+                if quit {
+                    let _ = snap_tx.send(WorkerEvent::QuitRequested);
+                    wake();
+                    break;
+                }
+            }
             Ok(Command::SetAutostart(enabled)) => {
                 let _ = service.set_autostart(enabled);
                 send_snapshot(&mut service);
@@ -279,6 +370,10 @@ fn worker_loop(
             }
             Ok(Command::SetPaused(macs)) => {
                 service.set_paused(macs);
+                send_snapshot(&mut service);
+            }
+            Ok(Command::SetAutoReboot(enabled)) => {
+                service.set_auto_reboot(enabled);
                 send_snapshot(&mut service);
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -344,6 +439,7 @@ struct Controls {
     anti_sleep: HWND,
     wlan_ps: HWND,
     notify: HWND,
+    auto_reboot: HWND,
     footer: HWND,
 }
 
@@ -396,11 +492,12 @@ impl Controls {
             anti_sleep: n,
             wlan_ps: n,
             notify: n,
+            auto_reboot: n,
             footer: n,
         }
     }
 
-    fn all(&self) -> [HWND; 46] {
+    fn all(&self) -> [HWND; 47] {
         [
             self.heading,
             self.subtitle,
@@ -447,6 +544,7 @@ impl Controls {
             self.anti_sleep,
             self.wlan_ps,
             self.notify,
+            self.auto_reboot,
             self.footer,
         ]
     }
@@ -466,6 +564,7 @@ struct App {
     anti_sleep: bool,
     wlan_power_saving_off: bool,
     notify_new_client: bool,
+    auto_reboot: bool,
     net: RouterNet,
     show_password: bool,
     config_error: Option<String>,
@@ -473,6 +572,9 @@ struct App {
     local_info: Option<String>,
     snapshot: Snapshot,
     have_snapshot: bool,
+    /// Pemulihan orphan otomatis berjalan/menunggu retry:
+    /// Start/Stop terkunci sampai snapshot menyatakan selesai.
+    recovering: bool,
     busy: Option<(CommandKind, &'static str)>,
     /// Worker gagal dibuat atau berhenti (channel putus): perintah
     /// Start/Stop/autostart dinonaktifkan, busy tidak boleh macet
@@ -567,6 +669,7 @@ impl App {
             anti_sleep: cfg.anti_sleep,
             wlan_power_saving_off: cfg.wlan_power_saving_off,
             notify_new_client: cfg.notify_new_client,
+            auto_reboot: cfg.auto_reboot,
             net: cfg.net,
             show_password: false,
             config_error,
@@ -577,6 +680,7 @@ impl App {
                 ..Snapshot::default()
             },
             have_snapshot: false,
+            recovering: false,
             busy: None,
             worker_failed,
             worker_death_reported: false,
@@ -614,6 +718,13 @@ impl App {
         strings(self.language)
     }
 
+    /// Start/Stop terkunci: snapshot pertama belum datang
+    /// (pemulihan orphan launch bisa berjalan), perintah manual
+    /// sedang jalan, atau pemulihan orphan belum selesai.
+    fn start_stop_locked(&self) -> bool {
+        start_stop_locked(self.have_snapshot, self.busy.is_some(), self.recovering)
+    }
+
     fn form_config(&self, autostart: bool) -> Config {
         Config {
             mode: self.mode,
@@ -628,6 +739,7 @@ impl App {
             anti_sleep: self.anti_sleep,
             wlan_power_saving_off: self.wlan_power_saving_off,
             notify_new_client: self.notify_new_client,
+            auto_reboot: self.auto_reboot,
             net: self.net.clone(),
         }
     }
@@ -727,7 +839,9 @@ impl App {
         self.sync_form_from_controls();
         // Running tapi hotspot mati di luar aplikasi: Start adalah
         // jalur pemulihan, jadi tetap diizinkan.
-        if self.busy.is_some() || (self.snapshot.running && !self.snapshot.hotspot_down) {
+        if self.start_stop_locked()
+            || (self.snapshot.running && !self.snapshot.hotspot_down)
+        {
             return;
         }
         if self.snapshot.state_blocked {
@@ -774,7 +888,7 @@ impl App {
     }
 
     fn request_stop(&mut self) {
-        if self.busy.is_some()
+        if self.start_stop_locked()
             || self.worker_failed
             || !self.snapshot.can_stop
             || !self.snapshot.is_admin
@@ -797,10 +911,11 @@ impl App {
             self.close_now();
             return;
         }
-        if self.busy.is_some() {
-            // Antre di belakang perintah yang sedang jalan (mis.
-            // Keluar saat Start): CommandDone-nya yang melanjutkan
-            // ke Stop+restore+close. Tidak membunuh orkestrasi di
+        if self.busy.is_some() || self.recovering || !self.have_snapshot {
+            // Antre di belakang perintah/pemulihan yang sedang
+            // jalan (mis. Keluar saat Start atau pemulihan
+            // orphan): selesainya yang melanjutkan ke
+            // Stop+restore+close. Tidak membunuh orkestrasi di
             // tengah dan tidak batal senyap.
             self.pending_quit = true;
             return;
@@ -808,6 +923,23 @@ impl App {
         if self.snapshot.can_stop && self.snapshot.is_admin {
             self.pending_quit = true;
             self.request_stop();
+        } else if self.snapshot.can_stop {
+            // Radio/state masih ada tapi bukan Administrator:
+            // jangan keluar senyap meninggalkan hotspot broadcast
+            // tanpa runtime. Tampilkan jendela + banner restart
+            // as Administrator; Keluar sesudah itu mematikan
+            // radio bersih dulu.
+            self.local_error = Some(match self.language {
+                Language::Id => "Hotspot masih aktif. Restart as Administrator \
+                                 supaya Keluar bisa mematikan radio bersih."
+                    .to_string(),
+                Language::En => "Hotspot is still active. Restart as \
+                                 Administrator so Quit can turn the radio \
+                                 off cleanly."
+                    .to_string(),
+            });
+            self.show_window();
+            self.refresh_ui();
         } else {
             self.close_now();
         }
@@ -857,6 +989,12 @@ impl App {
                 self.show_window();
                 self.refresh_ui();
             }
+        } else if self.snapshot.can_stop {
+            // Masih ada radio/state tapi bukan Administrator:
+            // jangan keluar senyap (lihat request_quit).
+            self.pending_quit = false;
+            self.show_window();
+            self.refresh_ui();
         } else {
             // Tidak ada yang perlu di-stop (mis. Start gagal bersih).
             self.pending_quit = false;
@@ -918,6 +1056,7 @@ impl App {
                         self.worker_death_reported = true;
                         self.worker_failed = true;
                         changed = true;
+                        self.recovering = false;
                         let was_busy = self.busy.take().is_some();
                         let already_worker_error = self
                             .local_error
@@ -962,6 +1101,7 @@ impl App {
                     }
                     let first = !self.have_snapshot;
                     self.have_snapshot = true;
+                    self.recovering = snapshot.recovering;
                     self.snapshot = snapshot;
                     if first && self.pending_auto_start {
                         self.pending_auto_start = false;
@@ -969,8 +1109,28 @@ impl App {
                             self.request_start();
                         }
                     }
+                    if self.pending_quit
+                        && self.busy.is_none()
+                        && !self.recovering
+                    {
+                        // Keluar yang diantrekan selama pemulihan
+                        // orphan: lanjutkan sekarang pemulihan
+                        // selesai (Stop+restore, atau tutup bila
+                        // tidak ada yang perlu di-stop).
+                        self.pending_quit = false;
+                        self.request_quit();
+                    }
+                }
+                WorkerEvent::Recovering => {
+                    self.recovering = true;
                 }
                 WorkerEvent::CommandDone(kind) => self.on_command_done(kind),
+                WorkerEvent::QuitRequested => {
+                    // Worker sudah Stop bersih untuk CLI quit;
+                    // tutup tanpa Stop kedua.
+                    self.pending_quit = false;
+                    self.close_now();
+                }
             }
         }
         while let Ok(event) = self.tray_rx.try_recv() {
@@ -1610,6 +1770,10 @@ impl App {
             "BUTTON", t.notify_new_client,
             child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
             IDC_NOTIFY, f)?;
+        c.auto_reboot = self.create_setting(
+            "BUTTON", t.auto_reboot,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_AUTO_REBOOT, f)?;
         c.separator_clients = self.create_control(
             "STATIC",
             "",
@@ -1683,6 +1847,7 @@ impl App {
             set_checked(self.controls.anti_sleep, self.anti_sleep);
             set_checked(self.controls.wlan_ps, self.wlan_power_saving_off);
             set_checked(self.controls.notify, self.notify_new_client);
+            set_checked(self.controls.auto_reboot, self.auto_reboot);
             set_checked(self.controls.show_password, self.show_password);
             for label in ["Bahasa Indonesia", "English"] {
                 let label_w = wide(label);
@@ -1864,6 +2029,7 @@ impl App {
             (c.anti_sleep, t.anti_sleep),
             (c.wlan_ps, t.wlan_power_saving_off),
             (c.notify, t.notify_new_client),
+            (c.auto_reboot, t.auto_reboot),
         ] {
             let h = self.measure_text_h(text, self.font, w - s(22)).max(s(24));
             move_window(hwnd, x, y, w, h, true);
@@ -1943,6 +2109,16 @@ impl App {
         if let Some((_, busy)) = self.busy {
             status_lines.push(busy.to_string());
         }
+        if self.recovering {
+            status_lines.push(match self.language {
+                Language::Id => {
+                    "Memulihkan hotspot otomatis, tunggu selesai...".to_string()
+                }
+                Language::En => {
+                    "Recovering hotspot automatically, please wait...".to_string()
+                }
+            });
+        }
         status_lines.join("\r\n")
     }
 
@@ -1988,6 +2164,18 @@ impl App {
     /// (ketikan user adalah sumber kebenaran).
     fn refresh_ui(&mut self) {
         if !self.controls_created {
+            return;
+        }
+        // Anti-rekursi: menulis sel ListView (LVM_SETITEMTEXT)
+        // memicu LVN_ITEMCHANGED SINKRON, yang handler-nya
+        // memanggil refresh_ui lagi selagi clients_shown belum
+        // diperbarui -> sel yang sama ditulis ulang tanpa henti
+        // -> stack overflow c00000fd, app tertutup sendiri
+        // beberapa detik sesudah klien terhubung + traffic
+        // berubah (WER laptop uji 31 Des 06:24, ntdll). EN_CHANGE/
+        // CBN_SELCHANGE sudah dijaga is_updating; refresh
+        // bersarang sekarang ditolak di pintu yang sama.
+        if is_updating() {
             return;
         }
         let _guard = UpdateGuard::new();
@@ -2089,17 +2277,21 @@ impl App {
         set_text_if_changed(c.message, &mut self.message_shown, &message_text);
         let form_valid = validation.is_empty();
         set_text_if_changed(c.validation, &mut self.validation_shown, &validation);
+        // Start/Stop terkunci selama snapshot pertama belum
+        // datang, perintah manual jalan, atau pemulihan orphan
+        // otomatis belum selesai.
+        let locked = self.start_stop_locked();
         let can_start = !self.worker_failed
             && self.snapshot.is_admin
             && (!self.snapshot.running || self.snapshot.hotspot_down)
             && !self.snapshot.state_blocked
-            && self.busy.is_none()
+            && !locked
             && form_valid;
         set_enabled(c.start, can_start);
         let can_stop = !self.worker_failed
             && self.snapshot.is_admin
             && self.snapshot.can_stop
-            && self.busy.is_none();
+            && !locked;
         set_enabled(c.stop, can_stop);
 
         // Upstream combobox: otomatis + adapter non-virtual.
@@ -2285,6 +2477,7 @@ impl App {
         set_checked(c.anti_sleep, self.anti_sleep);
         set_checked(c.wlan_ps, self.wlan_power_saving_off);
         set_checked(c.notify, self.notify_new_client);
+        set_checked(c.auto_reboot, self.auto_reboot);
 
         // Status berubah = semua kontrol di bawahnya bergeser:
         // gambar ulang penuh supaya tidak ada sisa render lama
@@ -2319,6 +2512,7 @@ impl App {
         set_text(c.anti_sleep, t.anti_sleep);
         set_text(c.wlan_ps, t.wlan_power_saving_off);
         set_text(c.notify, t.notify_new_client);
+        set_text(c.auto_reboot, t.auto_reboot);
         set_text(c.qr_btn, t.qr_button);
         set_text(c.footer, &self.footer_text());
         set_client_columns(c.clients, &t);
@@ -2466,6 +2660,13 @@ impl App {
                 self.notify_new_client = is_checked(self.controls.notify);
                 self.sync_form_from_controls();
                 self.save_config();
+                self.refresh_ui();
+            }
+            (IDC_AUTO_REBOOT, BN_CLICKED) => {
+                self.auto_reboot = is_checked(self.controls.auto_reboot);
+                self.sync_form_from_controls();
+                self.save_config();
+                let _ = self.cmd_tx.send(Command::SetAutoReboot(self.auto_reboot));
                 self.refresh_ui();
             }
             (IDC_SAVE, BN_CLICKED) => {
@@ -2684,7 +2885,9 @@ unsafe extern "system" fn wnd_proc(
             let hdr = lparam.0 as *const NMHDR;
             if !hdr.is_null() {
                 let hdr = unsafe { &*hdr };
-                if hdr.idFrom == IDC_CLIENTS as usize && hdr.code == LVN_ITEMCHANGED {
+                if hdr.idFrom == IDC_CLIENTS as usize && hdr.code == LVN_ITEMCHANGED
+                    && !is_updating()
+                {
                     app.refresh_ui();
                 }
             }
@@ -2774,7 +2977,8 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
     let _ = logger.log_at(
         &local_timestamp(),
         &format!(
-            "GUI mulai (autostart={autostart_flag}, handoff={handoff}, admin={})",
+            "GUI mulai versi {} (autostart={autostart_flag}, handoff={handoff}, admin={})",
+            env!("CARGO_PKG_VERSION"),
             is_admin()
         ),
     );
@@ -2783,18 +2987,24 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
         Ok(false) => {
             let _ = logger.log_at(
                 &local_timestamp(),
-                "instance lain sudah jalan; instance ini keluar",
+                "instance lain sudah jalan; instance ini keluar (jendela instance lama ditampilkan)",
             );
             focus_existing_window(WINDOW_TITLE);
             return Ok(());
         }
         Err(e) => {
-            // Mutex gagal bukan alasan aplikasi tidak jalan sama
-            // sekali; catat dan lanjut (risiko dobel instance kecil).
+            // Fail-closed: tanpa penanda mutex sama sekali,
+            // lanjut berarti risiko dua GUI/worker berebut
+            // hotspot, DHCP, dan NAT (terbukti dua proses jalan
+            // bersamaan 31 Des). Keluar terlihat, bukan diam.
             let _ = logger.log_at(
                 &local_timestamp(),
-                &format!("cek instance tunggal gagal, lanjut: {e}"),
+                &format!("cek instance tunggal gagal total, keluar: {e}"),
             );
+            return Err(format!(
+                "cek instance tunggal gagal, aplikasi tidak dijalankan \
+                 supaya tidak dobel: {e}"
+            ));
         }
     }
     // Lepas konsol: binary ini subsystem console supaya CLI tetap
@@ -2838,6 +3048,44 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
         hwnd_slot.clone(),
     ));
     app.tray = tray;
+
+    // Server pipe kontrol CLI: hanya instance pemenang mutex
+    // yang sampai sini, jadi pipe selalu milik pemilik runtime.
+    // Gagal membuat pipe (dimiliki proses lain) terlog jelas;
+    // GUI tetap jalan, CLI akan melaporkan tidak ada jawaban.
+    {
+        let cmd_tx = app.cmd_tx.clone();
+        let handler: Arc<dyn Fn(ControlRequest) -> ControlResponse + Send + Sync> =
+            Arc::new(move |request| {
+                let (reply_tx, reply_rx) = channel::<ControlResponse>();
+                if cmd_tx.send(Command::Control(request, reply_tx)).is_err() {
+                    return ControlResponse::err(
+                        "worker GUI tidak jalan; perintah kontrol tidak terkirim",
+                    );
+                }
+                reply_rx
+                    .recv_timeout(Duration::from_secs(120))
+                    .unwrap_or_else(|_| {
+                        ControlResponse::err(
+                            "worker GUI tidak menjawab perintah kontrol dalam 120 detik",
+                        )
+                    })
+            });
+        match crate::win::control::spawn_control_server(handler) {
+            Ok(()) => {
+                let _ = logger.log_at(
+                    &local_timestamp(),
+                    "pipe kontrol CLI hidup (start/stop/restart/status/quit)",
+                );
+            }
+            Err(e) => {
+                let _ = logger.log_at(
+                    &local_timestamp(),
+                    &format!("pipe kontrol CLI GAGAL dibuat: {e}"),
+                );
+            }
+        }
+    }
 
     let result = create_main_window(&mut app);
     let hwnd = match result {

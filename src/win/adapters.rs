@@ -7,7 +7,7 @@ use crate::core::hotspot::WinError;
 use std::net::Ipv4Addr;
 use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetIpNetTable, GET_ADAPTERS_ADDRESSES_FLAGS,
+    GetAdaptersAddresses, GetIpNetTable, GAA_FLAG_INCLUDE_GATEWAYS,
     IP_ADAPTER_ADDRESSES_LH, MIB_IPNETROW_LH, MIB_IPNETTABLE,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -28,6 +28,11 @@ pub(crate) struct RawAdapter {
     /// Semua alamat IPv4 unicast adapter ini (alamat + prefix
     /// on-link), termasuk APIPA; untuk pembersihan IP sisa persis.
     pub ipv4_addresses: Vec<(Ipv4Addr, u8)>,
+    /// Gateway IPv4 pertama adapter (watchdog upstream ping ini).
+    pub gateway: Option<Ipv4Addr>,
+    /// Server DNS IPv4 adapter (DHCP voucher memberi 10.10.0.1):
+    /// forwarder lokal meneruskan ke sini dulu sebelum publik.
+    pub dns_servers: Vec<Ipv4Addr>,
 }
 
 impl From<&RawAdapter> for AdapterInfo {
@@ -115,7 +120,7 @@ pub(crate) fn adapters_raw() -> Result<Vec<RawAdapter>, WinError> {
     let buf = call_with_growing_buffer("GetAdaptersAddresses", |ptr, size| unsafe {
         GetAdaptersAddresses(
             AF_INET.0 as u32,
-            GET_ADAPTERS_ADDRESSES_FLAGS(0),
+            GAA_FLAG_INCLUDE_GATEWAYS,
             None,
             ptr.map(|p| p as *mut IP_ADAPTER_ADDRESSES_LH),
             size,
@@ -133,11 +138,15 @@ pub(crate) fn adapters_raw() -> Result<Vec<RawAdapter>, WinError> {
         let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
         let is_hosted_virtual = is_hosted_virtual_adapter(&name, &description);
         let ipv4_addresses = all_ipv4_addresses(a);
+        let gateway = first_gateway(a);
+        let dns_servers = all_dns_servers(a);
         out.push(RawAdapter {
             guid: normalize_guid(&guid),
             is_up: a.OperStatus == IfOperStatusUp,
             ipv4_subnet: first_ipv4_subnet(&ipv4_addresses),
             ipv4_addresses,
+            gateway,
+            dns_servers,
             name,
             description,
             index,
@@ -200,7 +209,7 @@ pub(crate) fn adapter_guids() -> Result<Vec<String>, WinError> {
     let buf = call_with_growing_buffer("GetAdaptersAddresses(AF_UNSPEC)", |ptr, size| unsafe {
         GetAdaptersAddresses(
             0, // AF_UNSPEC
-            GET_ADAPTERS_ADDRESSES_FLAGS(0),
+            GAA_FLAG_INCLUDE_GATEWAYS,
             None,
             ptr.map(|p| p as *mut IP_ADAPTER_ADDRESSES_LH),
             size,
@@ -312,4 +321,74 @@ pub fn arp_clients(subnet: Ipv4Subnet) -> Result<Vec<Client>, WinError> {
         })
         .collect();
     Ok(parse_arp_entries(&raw, subnet))
+}
+
+/// Gateway IPv4 pertama dari rantai FirstGatewayAddress (butuh
+/// GAA_FLAG_INCLUDE_GATEWAYS saat GetAdaptersAddresses).
+fn first_gateway(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
+    let mut cur = a.FirstGatewayAddress;
+    while !cur.is_null() {
+        // SAFETY: rantai gateway di dalam buffer
+        // GetAdaptersAddresses yang masih hidup selama panggilan.
+        let entry = unsafe { &*cur };
+        let sockaddr = entry.Address.lpSockaddr;
+        if !sockaddr.is_null() && entry.Address.iSockaddrLength >= 16 {
+            let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
+            if sin.sin_family == AF_INET {
+                let addr = Ipv4Addr::from(u32::from_be(unsafe {
+                    sin.sin_addr.S_un.S_addr
+                }));
+                if !addr.is_unspecified() {
+                    return Some(addr);
+                }
+            }
+        }
+        cur = entry.Next;
+    }
+    None
+}
+
+/// Gateway IPv4 adapter berindeks `index` untuk probe watchdog.
+pub fn adapter_gateway(index: u32) -> Result<Option<Ipv4Addr>, WinError> {
+    Ok(adapters_raw()?
+        .into_iter()
+        .find(|a| a.index == index)
+        .and_then(|a| a.gateway))
+}
+
+/// Semua server DNS IPv4 adapter dari rantai
+/// FirstDnsServerAddress (termasuk tanpa flag khusus; yang
+/// mematikannya hanya GAA_FLAG_SKIP_DNS_SERVER).
+fn all_dns_servers(a: &IP_ADAPTER_ADDRESSES_LH) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut cur = a.FirstDnsServerAddress;
+    while !cur.is_null() {
+        // SAFETY: rantai DNS di dalam buffer GetAdaptersAddresses
+        // yang masih hidup selama panggilan ini.
+        let entry = unsafe { &*cur };
+        let sockaddr = entry.Address.lpSockaddr;
+        if !sockaddr.is_null() && entry.Address.iSockaddrLength >= 16 {
+            let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
+            if sin.sin_family == AF_INET {
+                let addr = Ipv4Addr::from(u32::from_be(unsafe {
+                    sin.sin_addr.S_un.S_addr
+                }));
+                if !addr.is_unspecified() && !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+        cur = entry.Next;
+    }
+    out
+}
+
+/// Server DNS IPv4 adapter berindeks `index` untuk forwarder
+/// lokal + probe watchdog.
+pub fn adapter_dns_servers(index: u32) -> Result<Vec<Ipv4Addr>, WinError> {
+    Ok(adapters_raw()?
+        .into_iter()
+        .find(|a| a.index == index)
+        .map(|a| a.dns_servers)
+        .unwrap_or_default())
 }

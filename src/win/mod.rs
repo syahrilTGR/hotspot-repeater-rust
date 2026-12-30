@@ -19,12 +19,14 @@ pub mod wlan;
 pub mod router;
 #[cfg(windows)]
 pub mod power;
+#[cfg(windows)]
+pub mod control;
 
 // Re-export adalah permukaan API untuk GUI Task 5; sebagian belum
 // dipakai CLI sehingga warning unused dimatikan di sini saja.
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use adapters::{adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, hosted_adapter_index, list_adapters};
+pub use adapters::{adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, hosted_adapter_index, list_adapters};
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use admin::{is_admin, restart_as_admin, restart_as_admin_with_extra_arg};
@@ -48,6 +50,30 @@ pub use power::{disable_wlan_power_saving, AntiSleepGuard};
 
 #[cfg(windows)]
 use crate::core::hotspot::WinError;
+
+/// Jalankan proses eksternal (netsh/powercfg/schtasks/shutdown/
+/// ping) TANPA jendela console berkedip di layar keluarga.
+/// Semua spawn proses anak wajib lewat sini (atau
+/// `creation_flags(CREATE_NO_WINDOW)` sendiri bila butuh spawn
+/// async seperti PowerShell di wlan.rs): GUI subsystem tidak
+/// punya console, jadi proses console anak tanpa flag ini
+/// membuka terminal baru tiap kali — saat Start itu netsh IP
+/// statis + forwarding 2 adapter + powercfg 3 kali.
+pub fn run_quiet<I, S>(program: &str, args: I) -> std::io::Result<std::process::Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+}
 
 /// Satu adapter jaringan sebagaimana dilihat GUI/CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +287,7 @@ pub struct AdapterIpv4 {
     pub prefix_len: u8,
 }
 
-/// IP statis sisa Router Mode aplikasi hotspot lama (gateway 192.168.5.1/24)
+/// IP statis sisa Router Mode MyPublicWiFi (gateway 192.168.5.1/24)
 /// yang tertinggal di adapter hotspot dan bisa menghalangi ICS
 /// memasang subnetnya sendiri (192.168.137.1/24).
 pub const STALE_ROUTER_MODE_IP: std::net::Ipv4Addr =
@@ -415,8 +441,8 @@ pub fn enable_retry_decision(
     }
 }
 
-/// Urutan EnableSharing attempt persis aplikasi hotspot lama
-/// (koreksi audit pefile+capstone, EnableICS 0x6328CC /
+/// Urutan EnableSharing attempt persis MyPublicWiFi 30.1
+/// (koreksi bedah Neon pefile+capstone, EnableICS 0x6328CC /
 /// EnableSharingOne 0x632698): EnableSharing(0=public) dulu, baru
 /// EnableSharing(1=private), sesudah reset Public/PrivateIndex
 /// -1/-1 sebelum DisableSharing semua dan tulis indeksnya.
@@ -466,7 +492,7 @@ pub fn shared_access_registry_access(base_access: u32) -> u32 {
 /// DisableSharing semua, tidak tulis registry, tidak bersihkan
 /// IP, pasangan sekaligus). Attempt ncpa: koneksi lain dengan
 /// SharingEnabled=true di luar pasangan target tetap
-/// di-DisableSharing (koreksi wajib audit), lalu
+/// di-DisableSharing (koreksi wajib audit Neon), lalu
 /// EnableSharing public -> private langsung. Yang dimatikan
 /// termasuk koneksi ghost SharingEnabled=true yang tidak
 /// terpetakan ke ifIndex atau jenisnya tak dikenal — itu bukan
@@ -714,24 +740,95 @@ pub fn local_timestamp() -> String {
 #[cfg(windows)]
 pub fn acquire_single_instance() -> Result<bool, WinError> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\HotspotRepeaterSingleInstance"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
-        .map_err(|e| WinError::new("instance tunggal", e.code().0 as u32, format!("CreateMutexW: {e}")))?;
-    // CreateMutexW sukses juga bila mutex sudah ada; GetLastError
-    // yang membedakan. Handle tidak ditutup: kepemilikannya adalah
-    // penanda instance selama proses hidup.
-    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    if already {
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
-        Ok(false)
-    } else {
-        Ok(true)
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+    };
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+    // Handle penanda disimpan statis eksplisit: kepemilikannya
+    // adalah penanda instance selama proses hidup, tidak boleh
+    // bergantung pada handle yang "dibiarkan" di stack.
+    static HELD: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+    // Dua namespace sekaligus. `Local\` saja tidak terlihat dari
+    // sesi Windows lain (task terjadwal vs klik shortcut bisa
+    // beda sesi -> dua proses GUI terbukti jalan bersamaan
+    // 31 Des). `Global\` menjangkau semua sesi, tapi membuatnya
+    // butuh privilege admin/service: peluncuran non-admin pertama
+    // gagal di leg Global dan cukup berpegang pada Local; proses
+    // admin berikutnya di sesi yang sama tetap tertangkap leg
+    // Local. Instance sah hanya bila TIDAK ADA leg yang sudah
+    // dimiliki proses lain.
+    let mut held: Vec<HANDLE> = Vec::new();
+    let mut last_err: Option<WinError> = None;
+    for name_str in [
+        "Global\\HotspotRepeaterSingleInstance",
+        "Local\\HotspotRepeaterSingleInstance",
+    ] {
+        let name: Vec<u16> = name_str.encode_utf16().chain([0]).collect();
+        if name_str.starts_with("Global\\") {
+            // Probe dulu: mutex Global milik proses admin yang
+            // sudah jalan bisa menolak CreateMutexW non-admin
+            // dengan ACCESS_DENIED, yang tanpa probe terbaca
+            // sebagai "leg gagal, lanjut Local saja" padahal
+            // instance lain JELAS ada. OpenMutex sukses atau
+            // ACCESS_DENIED sama-sama berarti sudah ada;
+            // FILE_NOT_FOUND berarti belum ada, lanjut buat.
+            match unsafe {
+                OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr()))
+            } {
+                Ok(handle) => {
+                    let _ = unsafe { CloseHandle(handle) };
+                    for h in held {
+                        let _ = unsafe { CloseHandle(h) };
+                    }
+                    return Ok(false);
+                }
+                Err(e) if e.code().0 as u32 == ERROR_ACCESS_DENIED.0 => {
+                    for h in held {
+                        let _ = unsafe { CloseHandle(h) };
+                    }
+                    return Ok(false);
+                }
+                Err(_) => {}
+            }
+        }
+        match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
+            Ok(handle) => {
+                // CreateMutexW sukses juga bila mutex sudah ada;
+                // GetLastError yang membedakan, dibaca SEGERA
+                // sesudah panggilan sebelum API lain menimpanya.
+                let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+                if already {
+                    let _ = unsafe { CloseHandle(handle) };
+                    for h in held {
+                        let _ = unsafe { CloseHandle(h) };
+                    }
+                    return Ok(false);
+                }
+                held.push(handle);
+            }
+            Err(e) => {
+                last_err = Some(WinError::new(
+                    "instance tunggal",
+                    e.code().0 as u32,
+                    format!("CreateMutexW {name_str}: {e}"),
+                ));
+            }
+        }
     }
+    if held.is_empty() {
+        // Kedua leg gagal dibuat: tidak ada penanda sama sekali.
+        // Pemanggil wajib fail-closed (keluar), bukan lanjut
+        // berisiko proses kedua berebut hotspot/DHCP/NAT.
+        return Err(last_err.unwrap_or_else(|| {
+            WinError::new("instance tunggal", 0, "CreateMutexW gagal tanpa kode")
+        }));
+    }
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(held.iter().map(|h| h.0 as isize));
+    Ok(true)
 }
 
 /// Akuisisi instance tunggal dengan retry khusus handoff
@@ -1085,7 +1182,7 @@ mod tests {
 
     #[test]
     fn ics_enable_order_is_public_then_private_like_30_1() {
-        // Koreksi audit: 30.1 EnableSharing(0 public) dulu,
+        // Koreksi bedah Neon: 30.1 EnableSharing(0 public) dulu,
         // baru EnableSharing(1 private); varian A/B dibatalkan.
         assert_eq!(
             ics_enable_order(7, 9),

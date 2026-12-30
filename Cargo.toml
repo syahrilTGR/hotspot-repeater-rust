@@ -1,6 +1,6 @@
 [package]
 name = "hotspot-repeater"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "Hotspot Repeater Rust: Windows hosted-network hotspot with Router NAT (DHCP, DNS forwarder, WinDivert NAT), tray GUI, and autostart"
 license = "MIT"
@@ -45,6 +45,9 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Power",
+    # Named pipe kontrol CLI <-> GUI + CreateFile/ReadFile pipe.
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
     # Nama modul menyesatkan: crate `windows` menaruh API ICS
     # (INetSharingManager, netcon.h) di modul WindowsFirewall.
     # Hanya tipe ICS yang diimpor; API aturan firewall (INetFw*)

@@ -1,6 +1,6 @@
 //! Orkestrasi start/stop hotspot di balik trait.
 //!
-//! Urutan perilaku mengikuti dokumentasi perilaku (LAPORAN-PERILAKU.md), kode
+//! Urutan perilaku mengikuti laporan RE (LAPORAN-PERILAKU.md), kode
 //! sendiri (clean-room). Implementasi Windows asli ada di modul `win`
 //! (task berikutnya); di sini urutannya diuji dengan mock di Linux.
 
@@ -54,7 +54,7 @@ impl std::error::Error for WinError {}
 /// Hosted Network lama (WlanHostedNetwork API), bukan Mobile Hotspot.
 ///
 /// Catatan urutan: orkestrasi memanggil `stop_existing` sebelum `open`
-/// mengikuti urutan perilaku dokumentasi perilaku. API Windows butuh handle untuk
+/// mengikuti urutan perilaku laporan RE. API Windows butuh handle untuk
 /// ForceStop, jadi implementasi Windows boleh membuka handle lebih dulu
 /// di dalam `stop_existing`; yang dijaga adalah urutan perilaku luar.
 ///
@@ -139,7 +139,7 @@ pub struct StartOutcome {
     pub old_ics_indices: Option<(u32, u32)>,
 }
 
-/// Nyalakan hotspot + ICS mengikuti urutan dokumentasi perilaku:
+/// Nyalakan hotspot + ICS mengikuti urutan laporan RE:
 /// validasi, stop lama, open, enable, set_key, set_connection_settings
 /// (kandidat max_peers dengan fallback, lihat di bawah), force_start,
 /// verifikasi active (retry sekali sesudah 4 detik), poll adapter
@@ -187,7 +187,7 @@ pub fn start_hotspot(
     wlan.force_start()?;
 
     // Sesudah force_start, semua kegagalan membersihkan hotspot
-    // setengah jalan dengan force_stop (perilaku dokumentasi perilaku saat
+    // setengah jalan dengan force_stop (perilaku laporan RE saat
     // adapter virtual tidak ketemu), error aslinya tetap kembali.
     if let Err(e) = verify_active(wlan, sleeper) {
         return Err(cleanup(wlan, e));
@@ -232,7 +232,7 @@ pub fn start_hotspot_router(wlan:&mut impl WlanHostedNetwork,cfg:&Config,sleeper
  Ok(())
 }
 /// Set connection settings dengan kandidat fallback max_peers
-/// (perilaku dokumentasi perilaku): `max(saat_ini, 100)` lalu `min(saat_ini,
+/// (perilaku laporan RE): `max(saat_ini, 100)` lalu `min(saat_ini,
 /// 100)`. Query nilai saat ini gagal -> langsung 100.
 fn set_connection_settings_with_fallback(
     wlan: &mut impl WlanHostedNetwork,

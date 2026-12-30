@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.1.0-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.1.2-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -59,8 +59,17 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   DHCP, lease, dan DNS yang dibagikan ke klien.
 - **Anti-sleep + WLAN power saving mati** selama hotspot aktif
   (keduanya opsional).
-- **CLI** untuk diagnosis dan otomasi: `start`, `stop`, `status`,
-  `clients`, `autostart on|off|status`.
+- **Watchdog upstream** — probe gateway/DNS tiap 30 detik, putus
+  dinyatakan sesudah ~90 detik, reconnect profil WiFi tersimpan yang
+  sama (tidak menyentuh sesi voucher/captive portal), NAT diperbarui
+  bila IP upstream berubah, dan reboot sebagai jalan terakhir sesudah
+  ~10 menit dengan cooldown anti-loop.
+- **Pemulihan otomatis** — radio yatim (Started tanpa runtime) atau
+  thread runtime mati dipulihkan Stop+Start bersih; Start/Stop
+  terkunci selama pemulihan berjalan.
+- **CLI** kontrol via named pipe ke GUI yang berjalan: `start`,
+  `stop`, `restart`, `status`, `quit`, `clients`,
+  `autostart on|off|status`.
 - **Error dan log jelas** — tiap tahap melaporkan kegagalan dengan kode
   error Windows; log berotasi 1 MB.
 
@@ -71,9 +80,9 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   Windows (`netsh wlan show drivers` → "Hosted network supported:
   Yes"). Ini *bukan* Mobile Hotspot / Wi-Fi Direct. Banyak driver baru
   sudah membuang dukungan Hosted Network.
-- **Hak Administrator** untuk Start/Stop dan memasang/mencabut
-  autostart. GUI bisa dibuka tanpa admin dan menampilkan banner dengan
-  tombol "Restart as Administrator".
+- **Hak Administrator.** Exe menanam manifest
+  `requireAdministrator`, jadi menjalankannya memunculkan UAC; task
+  autostart (hak tertinggi) menjalankannya tanpa prompt.
 - Untuk Mode Router: `WinDivert.dll` dan `WinDivert64.sys` **di samping
   exe** (termasuk dalam paket rilis). Tanpa keduanya Mode Router gagal
   dengan error yang jelas; Mode ICS tidak membutuhkannya.
@@ -89,8 +98,8 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
    Jangan pindahkan exe sesudah autostart diaktifkan — Task Scheduler
    menunjuk path itu persis. Bila terpaksa pindah, matikan lalu
    nyalakan lagi autostart dari lokasi baru.
-2. Klik kanan `hotspot-repeater.exe` → **Run as administrator** → Yes
-   pada UAC.
+2. Jalankan `hotspot-repeater.exe` dan setujui UAC (exe meminta
+   Administrator lewat manifest tertanam).
 3. Buka **Pengaturan**: isi **SSID** (1–32 byte) dan **Password**
    (8–63 karakter; bawaan kosong, jadi langkah ini wajib), pilih
    adapter **Upstream** (atau biarkan otomatis Wi-Fi), lalu **Simpan**.
@@ -131,18 +140,22 @@ jalankan dari Command Prompt/PowerShell **elevated**:
 ```text
 hotspot-repeater                 GUI + tray
 hotspot-repeater --autostart     GUI ke tray, nyalakan hotspot bila dikonfigurasi
-hotspot-repeater start --ssid <SSID> --key <passphrase> [--upstream <nama adapter>]
+hotspot-repeater start [--ssid <SSID> --key <passphrase>] [--upstream <nama adapter>]
 hotspot-repeater stop
-hotspot-repeater status
+hotspot-repeater restart
+hotspot-repeater status          exit 0 sehat / 1 mati bersih / 2 setengah jadi
+hotspot-repeater quit            stop hotspot, keluar GUI (untuk tukar exe)
 hotspot-repeater clients
 hotspot-repeater autostart on|off|status
 hotspot-repeater --help
 ```
 
-Catatan: CLI `start` menulis SSID/password/upstream-nya ke
-`config.json` (toggle autostart dipertahankan), jadi autostart
-berikutnya memakai nilai itu. Simpan lagi dari GUI bila ingin nilai
-GUI kembali.
+CLI `start`/`stop`/`restart`/`status`/`quit` berbicara ke GUI yang
+berjalan lewat named pipe (`\\.\pipe\HotspotRepeaterControl`), karena
+proses GUI pemilik runtime DHCP/DNS/NAT. `start` tanpa flag memakai
+config tersimpan dan menjalankan GUI dulu bila perlu; sukses hanya
+dilaporkan sesudah hotspot terbukti sehat. Flag opsional
+`--ssid`/`--key`/`--upstream` memperbarui config tersimpan.
 
 ### File konfigurasi, state, dan log
 
@@ -157,18 +170,34 @@ bawah jendela GUI):
 
 ## Cara kerja
 
-```text
-                 WiFi upstream (login voucher di laptop ini)
-                              │
-                        ┌─────┴──────┐
-                        │   laptop   │  Hotspot Repeater Rust
-                        │  Router NAT│  DHCP · forwarder DNS · NAT
-                        └─────┬──────┘
-                              │  SSID Hosted Network (hotspotmu)
-                    ┌─────────┼─────────┐
-                   HP       laptop      TV …
-                  192.168.50.100–200, gateway 192.168.50.1
+```mermaid
+flowchart TB
+    Up["WiFi upstream<br/>(login voucher di laptop ini)"]
+    subgraph Laptop["Laptop — Hotspot Repeater Rust"]
+        Radio["Radio Hosted Network<br/>SSID kamu, WPA2-PSK AES"]
+        DHCP["Server DHCP<br/>UDP 67"]
+        DNS["Forwarder DNS<br/>UDP/TCP 53"]
+        NAT["NAT IPv4 via WinDivert<br/>SNAT / DNAT"]
+        WD["Watchdog + pemulihan<br/>probe · reconnect · reboot"]
+    end
+    HP["HP"]
+    PC["Laptop"]
+    TV["TV"]
+
+    Up <--> NAT
+    NAT <--> Radio
+    Radio <--> HP
+    Radio <--> PC
+    Radio <--> TV
+    HP -. "lease 192.168.50.x" .-> DHCP
+    HP -. "DNS via gateway" .-> DNS
+    DNS -->|"race: DNS upstream + 1.1.1.1 / 8.8.8.8"| Up
+    WD -. "memantau" .-> Up
+    WD -. "memulihkan" .-> Radio
 ```
+
+Klien mendapat `192.168.50.100`–`192.168.50.200` secara default,
+gateway `192.168.50.1` (pool dan gateway bisa diatur).
 
 - **Radio**: Hosted Network lama Windows (API `WlanHostedNetwork*`)
   dengan SSID/passphrase persisten. Aplikasi tidak menulis security
@@ -177,8 +206,13 @@ bawah jendela GUI):
 - **Mode Router**: adapter hotspot mendapat IP gateway statis (default
   `192.168.50.1/24`, bisa diatur). Server DHCP bawaan (UDP 67)
   menyewakan dari pool terkonfigurasi (default
-  `192.168.50.100`–`192.168.50.200`, lease 24 jam). Forwarder DNS
-  (UDP 53) menjawab klien bila DNS yang dibagikan adalah gateway. NAT
+  `192.168.50.100`–`192.168.50.200`, lease 24 jam); klien yang minta
+  lease basi dari jaringan lain di-NAK supaya DISCOVER ulang di
+  koneksi yang sama dan dapat internet di koneksi pertama. Forwarder
+  DNS (UDP/TCP 53) menjawab klien bila DNS yang dibagikan adalah
+  gateway, me-race DNS adapter upstream melawan fallback publik
+  (1.1.1.1 / 8.8.8.8) supaya portal voucher yang memblokir DNS publik
+  tidak merusak captive check pertama. NAT
   IPv4 jalan di user space: WinDivert menangkap paket klien, aplikasi
   menulis ulang source/destination (SNAT/DNAT, port 30000–44999)
   dengan checksum yang benar, lalu menginjeksi kembali. Counter byte
@@ -205,8 +239,9 @@ bawah jendela GUI):
 - **NAT user-space.** Tiap paket klien melewati aplikasi via
   WinDivert; di CPU sangat tua ini memakan sebagian throughput dan
   CPU. Trafik terfragmentasi dan error ICMP ditangani konservatif.
-- **Perubahan IP upstream** (DHCP renew/reconnect) bisa membuat
-  mapping NAT basi sampai hotspot direstart.
+- **Perubahan IP upstream** (DHCP renew/reconnect) ditangani watchdog
+  dengan me-restart cabang NAT memakai alamat baru; mapping sebelum
+  perubahan dibuang.
 - **Antivirus** bisa menandai driver WinDivert atau exe yang tidak
   ditandatangani. WinDivert adalah driver open-source bertanda tangan
   yang dipakai luas; exe-nya tidak code-signed.

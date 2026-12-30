@@ -6,6 +6,7 @@
 pub mod clients;
 #[allow(dead_code)]
 pub mod config;
+pub mod control;
 pub mod i18n;
 #[allow(dead_code)]
 pub mod hotspot;
@@ -14,3 +15,4 @@ pub mod state;
 pub mod qr;
 pub mod router;
 pub mod validate;
+pub mod watchdog;

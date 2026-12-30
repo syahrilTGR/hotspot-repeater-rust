@@ -15,11 +15,14 @@ pub const NAT_PORT_END: u16 = 44999;
 pub struct DhcpServer {
     leases: HashMap<[u8;6], (Ipv4Addr, Option<String>)>,
     blacklist: HashSet<[u8;6]>,
+    /// IP yang di-DECLINE klien (konflik di jaringan): jangan
+    /// ditawarkan lagi selama runtime ini hidup.
+    declined: HashSet<Ipv4Addr>,
     net: RouterNet,
 }
 impl DhcpServer {
     pub fn with_net(net: RouterNet) -> Self {
-        Self { leases: HashMap::new(), blacklist: HashSet::new(), net }
+        Self { leases: HashMap::new(), blacklist: HashSet::new(), declined: HashSet::new(), net }
     }
 }
 impl Default for DhcpServer {
@@ -28,40 +31,154 @@ impl Default for DhcpServer {
 impl DhcpServer {
     pub fn handle(&mut self, pkt:&[u8]) -> Option<Vec<u8>> {
         if pkt.len()<240 || pkt[0]!=1 || &pkt[236..240]!=&[99,130,83,99] { return None; }
-        let mut msg=None; let mut hostname=None; let mut i=240;
+        let mut msg=None; let mut hostname=None;
+        let mut requested=None; let mut server_id=None;
+        let mut i=240;
         while i<pkt.len() { let c=pkt[i]; if c==255 {break;} if c==0 {i+=1;continue;} let l=*pkt.get(i+1)? as usize;
-            if c==53 && l>=1 {msg=Some(*pkt.get(i+2)?);}
-            // Option 12: nama perangkat dari klien (bila dikirim).
-            if c==12 && l>=1 { if let Some(raw)=pkt.get(i+2..i+2+l) {
-                let name: String = raw.iter().map(|&b| b as char)
-                    .filter(|ch| ch.is_ascii_graphic() || *ch==' ')
-                    .collect::<String>().trim().chars().take(32).collect();
-                if !name.is_empty() { hostname=Some(name); }
-            } }
+            let val=pkt.get(i+2..i+2+l)?;
+            match c {
+                53 if l>=1 => msg=Some(val[0]),
+                // Option 12: nama perangkat dari klien (bila dikirim).
+                12 if l>=1 => {
+                    let name: String = val.iter().map(|&b| b as char)
+                        .filter(|ch| ch.is_ascii_graphic() || *ch==' ')
+                        .collect::<String>().trim().chars().take(32).collect();
+                    if !name.is_empty() { hostname=Some(name); }
+                }
+                // Option 50: IP yang diminta klien (SELECTING /
+                // INIT-REBOOT). Option 54: server yang dipilih.
+                50 if l==4 => requested=Some(Ipv4Addr::new(val[0],val[1],val[2],val[3])),
+                54 if l==4 => server_id=Some(Ipv4Addr::new(val[0],val[1],val[2],val[3])),
+                _ => {}
+            }
             i+=2+l; }
         let mac:[u8;6]=pkt[28..34].try_into().ok()?;
-        if self.blacklist.contains(&mac) { return None; }
         let gateway=self.net.gateway_ip().unwrap_or(GATEWAY);
         let pool_start: Ipv4Addr=self.net.pool_start.parse().unwrap_or(Ipv4Addr::new(192,168,50,POOL_START));
         let pool_end: Ipv4Addr=self.net.pool_end.parse().unwrap_or(Ipv4Addr::new(192,168,50,POOL_END));
-        let ip=if let Some(v)=self.leases.get(&mac){v.0}else{
-            let used:Vec<u8>=self.leases.values().map(|v|v.0.octets()[3]).collect();
-            let host=(pool_start.octets()[3]..=pool_end.octets()[3])
-                .find(|h|!used.contains(h)).unwrap_or(pool_start.octets()[3]);
-            let mut octets=gateway.octets(); octets[3]=host; Ipv4Addr::from(octets)};
+        let ciaddr=Ipv4Addr::new(pkt[12],pkt[13],pkt[14],pkt[15]);
+        let msg=msg?;
+        // RELEASE/DECLINE tidak pernah dibalas, tapi wajib
+        // membersihkan lease (dulu keduanya ikut membuat lease).
+        match msg {
+            7 => { self.leases.remove(&mac); return None; }
+            4 => {
+                if let Some((ip,_))=self.leases.remove(&mac) { self.declined.insert(ip); }
+                if let Some(ip)=requested { self.declined.insert(ip); }
+                return None;
+            }
+            1|3|8 => {}
+            _ => return None,
+        }
+        if self.blacklist.contains(&mac) { return None; }
+        let in_pool=|ip:Ipv4Addr| ip.octets()[..3]==gateway.octets()[..3]
+            && ip.octets()[3]>=pool_start.octets()[3]
+            && ip.octets()[3]<=pool_end.octets()[3];
+        let taken_by_other=|leases:&HashMap<[u8;6],(Ipv4Addr,Option<String>)>,ip:Ipv4Addr|
+            leases.iter().any(|(m,v)| *m!=mac && v.0==ip);
+        // INFORM: klien sudah punya IP, hanya minta opsi jaringan.
+        // Balas ACK yiaddr=0 tanpa lease/lease-time, tanpa alokasi
+        // (Windows mengirim ini untuk WPAD; dulu di-drop + lease
+        // sampah tercipta).
+        if msg==8 {
+            return Some(self.reply(pkt,5,Ipv4Addr::UNSPECIFIED,gateway,false));
+        }
+        if msg==3 {
+            // REQUEST memilih server lain: diam (RFC 2131).
+            if let Some(sid)=server_id { if sid!=gateway { return None; } }
+            let want=requested.or(if ciaddr.is_unspecified() {None} else {Some(ciaddr)});
+            if let Some(want)=want {
+                // Klien minta IP lama yang bukan miliknya di subnet
+                // ini (lease jaringan sebelumnya / pool berubah /
+                // IP dipakai MAC lain): NAK supaya klien SEGERA
+                // DISCOVER ulang dan dapat IP sah di koneksi yang
+                // sama. Dulu server ACK IP berbeda diam-diam;
+                // Android menolak/menunggu timeout, user harus
+                // konek ulang manual (konek 2x baru internet).
+                let mine=self.leases.get(&mac).map(|v|v.0);
+                if !in_pool(want) || taken_by_other(&self.leases,want)
+                    || self.declined.contains(&want)
+                    || mine.is_some_and(|ip| ip!=want) {
+                    self.leases.remove(&mac);
+                    return Some(self.reply(pkt,6,Ipv4Addr::UNSPECIFIED,gateway,false));
+                }
+                self.insert_lease(mac,want,hostname);
+                return Some(self.reply(pkt,5,want,gateway,true));
+            }
+            // REQUEST tanpa IP diminta: ACK lease yang ada/alokasi.
+            let Some(ip)=self.allocate(mac,None,pool_start,pool_end,gateway) else {
+                return Some(self.reply(pkt,6,Ipv4Addr::UNSPECIFIED,gateway,false));
+            };
+            self.insert_lease(mac,ip,hostname);
+            return Some(self.reply(pkt,5,ip,gateway,true));
+        }
+        // DISCOVER -> OFFER. Hint option 50 dihormati bila bebas
+        // di pool: klien dapat IP yang sama sejak koneksi pertama.
+        let hint=requested.filter(|ip| in_pool(*ip)
+            && !taken_by_other(&self.leases,*ip) && !self.declined.contains(ip));
+        let ip=self.allocate(mac,hint,pool_start,pool_end,gateway)?;
+        self.insert_lease(mac,ip,hostname);
+        Some(self.reply(pkt,2,ip,gateway,true))
+    }
+    fn insert_lease(&mut self, mac:[u8;6], ip:Ipv4Addr, hostname:Option<String>) {
         // Hostname terbaru menang; lease lama tanpa nama tidak
         // menghapus nama yang sudah diketahui.
         let known=self.leases.get(&mac).and_then(|v|v.1.clone());
         self.leases.insert(mac,(ip,hostname.or(known)));
-        let reply_type=match msg? {1=>2,3=>5,_=>return None};
+    }
+    fn allocate(&self, mac:[u8;6], hint:Option<Ipv4Addr>,
+                pool_start:Ipv4Addr, pool_end:Ipv4Addr, gateway:Ipv4Addr) -> Option<Ipv4Addr> {
+        // Lease lama di luar pool baru (setting pool diganti)
+        // tidak ditawarkan lagi: REQUEST-nya akan di-NAK, jadi
+        // OFFER harus IP pool sah sejak awal.
+        if let Some(v)=self.leases.get(&mac) {
+            let o=v.0.octets();
+            if o[..3]==gateway.octets()[..3]
+                && o[3]>=pool_start.octets()[3] && o[3]<=pool_end.octets()[3] {
+                return Some(v.0);
+            }
+        }
+        if let Some(ip)=hint { return Some(ip); }
+        let used:Vec<u8>=self.leases.values().map(|v|v.0.octets()[3]).collect();
+        // Pool penuh = tidak ada OFFER. Dulu fallback pool_start
+        // memberi IP duplikat ke klien berikutnya.
+        let host=(pool_start.octets()[3]..=pool_end.octets()[3])
+            .find(|h|!used.contains(h) && {
+                let mut o=gateway.octets(); o[3]=*h;
+                !self.declined.contains(&Ipv4Addr::from(o))
+            })?;
+        let mut octets=gateway.octets(); octets[3]=host; Some(Ipv4Addr::from(octets))
+    }
+    fn reply(&self, pkt:&[u8], reply_type:u8, yiaddr:Ipv4Addr,
+             gateway:Ipv4Addr, with_lease:bool) -> Vec<u8> {
+        let mac:&[u8]=&pkt[28..34];
         let mut r=vec![0u8;300]; r[0]=2; r[1]=1; r[2]=6; r[4..8].copy_from_slice(&pkt[4..8]);
-        r[16..20].copy_from_slice(&ip.octets()); r[20..24].copy_from_slice(&gateway.octets());
-        r[28..34].copy_from_slice(&mac); r[236..240].copy_from_slice(&[99,130,83,99]);
+        // Flags (broadcast) + giaddr disalin dari permintaan.
+        r[10..12].copy_from_slice(&pkt[10..12]);
+        r[16..20].copy_from_slice(&yiaddr.octets());
+        r[20..24].copy_from_slice(&gateway.octets());
+        r[24..28].copy_from_slice(&pkt[24..28]);
+        r[28..34].copy_from_slice(mac); r[236..240].copy_from_slice(&[99,130,83,99]);
         let mut o=240; let mut opt=|r:&mut Vec<u8>,c:u8,v:&[u8]|{r[o]=c;r[o+1]=v.len() as u8;r[o+2..o+2+v.len()].copy_from_slice(v);o+=2+v.len();};
-        let dns: Ipv4Addr=self.net.dns.parse().unwrap_or(gateway);
         opt(&mut r,53,&[reply_type]); opt(&mut r,54,&gateway.octets());
-        opt(&mut r,51,&self.net.lease_secs.to_be_bytes()); opt(&mut r,1,&[255,255,255,0]);
-        opt(&mut r,3,&gateway.octets()); opt(&mut r,6,&dns.octets()); r[o]=255; r.truncate(o+1); Some(r)
+        if reply_type!=6 {
+            let dns: Ipv4Addr=self.net.dns.parse().unwrap_or(gateway);
+            let mut bcast=gateway.octets(); bcast[3]=255;
+            if with_lease {
+                let lease=self.net.lease_secs;
+                opt(&mut r,51,&lease.to_be_bytes());
+                // T1/T2 eksplisit: klien renew unicast ke gateway
+                // sebelum lease habis, bukan broadcast DISCOVER
+                // baru yang terasa putus sesaat.
+                opt(&mut r,58,&(lease/2).to_be_bytes());
+                opt(&mut r,59,&(lease/8*7).to_be_bytes());
+            }
+            opt(&mut r,1,&[255,255,255,0]);
+            opt(&mut r,28,&bcast);
+            opt(&mut r,3,&gateway.octets());
+            opt(&mut r,6,&dns.octets());
+        }
+        r[o]=255; r.truncate(o+1); r
     }
 }
 
@@ -88,8 +205,43 @@ pub fn dhcp_msg_type(pkt:&[u8])->Option<u8>{
 }
 pub fn dhcp_msg_name(t:u8)->&'static str{match t{1=>"DISCOVER",2=>"OFFER",3=>"REQUEST",4=>"DECLINE",5=>"ACK",6=>"NAK",7=>"RELEASE",8=>"INFORM",_=>"LAIN"}}
 
-pub fn dns_upstream(query:&[u8], upstream:Ipv4Addr) -> Option<(Ipv4Addr,Vec<u8>)> {
-    if query.len()<12 {return None;} Some((upstream, query.to_vec()))
+/// Kode WinSock kirim DHCP yang layak dicoba ulang sebentar:
+/// 10049 WSAEADDRNOTAVAIL (alamat sumber gateway belum terpasang/
+/// masih tentative di adapter hotspot — persis saat orphan
+/// recovery Stop+Start: thread DHCP hidup sebelum IP statis
+/// selesai dipasang, ACK pertama gagal 10049), 10050 WSAENETDOWN,
+/// 10051 WSAENETUNREACH, 10065 WSAEHOSTUNREACH (interface baru
+/// naik). Kode lain (filter/socket rusak) tidak akan sembuh
+/// dengan retry, langsung gagal terlihat di log.
+pub fn dhcp_send_retryable(code:i32)->bool{ matches!(code,10049|10050|10051|10065) }
+
+/// Kandidat DNS upstream untuk forwarder lokal, urutan prioritas:
+/// DNS adapter upstream Wi-Fi dulu (voucher: 10.10.0.1 — portal
+/// sering hanya mengizinkan DNS-nya sendiri / membelokkan DNS
+/// publik, jadi query pertama klien ke 1.1.1.1 bisa timeout dan
+/// captive check Android membaca "no internet" di koneksi
+/// pertama), lalu fallback publik. DNS eksplisit di Pengaturan
+/// (bukan gateway) dihormati sendirian. Kandidat di subnet
+/// hotspot/gateway/unspecified dibuang supaya tidak loop.
+pub fn dns_candidates(shared_dns:Ipv4Addr, gateway:Ipv4Addr,
+                      upstream_dns:&[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    if shared_dns!=gateway { return vec![shared_dns]; }
+    let mut out:Vec<Ipv4Addr>=Vec::new();
+    for ip in upstream_dns.iter().copied()
+        .chain([Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]) {
+        if ip.is_unspecified() || ip==gateway
+            || ip.octets()[..3]==gateway.octets()[..3] { continue; }
+        if !out.contains(&ip) { out.push(ip); }
+    }
+    out
+}
+
+/// Respons DNS sah untuk diteruskan ke klien: QR terpasang dan
+/// ID sama dengan query. Tanpa ini balasan basi/acak dari
+/// kandidat yang kalah race bisa sampai ke klien.
+pub fn dns_response_matches(query:&[u8], resp:&[u8]) -> bool {
+    query.len()>=12 && resp.len()>=12
+        && resp[0..2]==query[0..2] && resp[2]&0x80!=0
 }
 
 /// Filter WinDivert NAT. Paket klien tiba INBOUND di adapter
@@ -108,7 +260,7 @@ pub fn nat_filter_forward(gateway:Ipv4Addr)->String{
     // dari cabang upstream; broadcast .255 dulu tertangkap
     // karena local delivery). Grammar: `not` hanya sebelum test
     // tunggal; pengecualian DHCP De Morgan per-test.
-    // Audit: TANPA ifIdx di filter forward — nilai ifIdx
+    // Audit Neon: TANPA ifIdx di filter forward — nilai ifIdx
     // paket forward tidak bisa diandalkan sebagai gerbang
     // capture (paket klien bisa tidak tertangkap sama sekali);
     // src subnet hotspot + classify() adalah penjaganya.
@@ -208,6 +360,14 @@ impl Nat {
     pub fn set_blocked_ips(&mut self, ips: &[Ipv4Addr]) {
         self.blocked_ips = ips.iter().copied().collect();
     }
+    /// Buang semua mapping NAT (IP upstream berubah: balasan ke
+    /// IP lama tidak akan datang, port mapping lama tidak boleh
+    /// bertabrakan dengan socket host di IP baru). Traffic,
+    /// blacklist, pause dipertahankan.
+    pub fn clear_mappings(&mut self) {
+        self.out.clear();
+        self.back.clear();
+    }
     /// Pause per IP lease: SNAT+DNAT didrop, lease DHCP utuh.
     pub fn set_paused_ips(&mut self, ips: &[Ipv4Addr]) {
         self.paused_ips = ips.iter().copied().collect();
@@ -252,6 +412,11 @@ impl Nat {
  fn dhcp(t:u8)->Vec<u8>{let mut p=vec![0u8;300];p[0]=1;p[28..34].copy_from_slice(&[1,2,3,4,5,6]);p[236..240].copy_from_slice(&[99,130,83,99]);p[240]=53;p[241]=1;p[242]=t;p[243]=255;p}
  #[test]fn dhcp_offer_ack(){let mut s=DhcpServer::default();let o=s.handle(&dhcp(1)).unwrap();assert_eq!(o[16..20],[192,168,50,100]);let a=s.handle(&dhcp(3)).unwrap();assert!(a.windows(3).any(|w|w==[53,1,5]));}
  #[test]fn dhcp_msg_type_log(){assert_eq!(dhcp_msg_type(&dhcp(1)),Some(1));assert_eq!(dhcp_msg_name(3),"REQUEST");}
+ #[test]fn dhcp_send_retryable_codes(){
+   // 10049: gateway belum terpasang saat orphan recovery.
+   for c in [10049,10050,10051,10065] { assert!(dhcp_send_retryable(c),"{c}"); }
+   for c in [0,10013,10022,10035,10054] { assert!(!dhcp_send_retryable(c),"{c}"); }
+ }
  #[test]fn nat_roundtrip(){let mut n=Nat::default();let mut p=vec![0u8;28];p[0]=0x45;p[2..4].copy_from_slice(&28u16.to_be_bytes());p[8]=64;p[9]=17;p[12..16].copy_from_slice(&[192,168,50,100]);p[16..20].copy_from_slice(&[8,8,8,8]);p[20..22].copy_from_slice(&1234u16.to_be_bytes());p[22..24].copy_from_slice(&53u16.to_be_bytes());p[24..26].copy_from_slice(&8u16.to_be_bytes());
   assert!(n.outbound(&mut p,Ipv4Addr::new(10,0,0,5)));assert_eq!(&p[12..16],&[10,0,0,5]);
   let mut q=p.clone();q[12..16].copy_from_slice(&[8,8,8,8]);q[16..20].copy_from_slice(&[10,0,0,5]);q[20..22].copy_from_slice(&53u16.to_be_bytes());q[22..24].copy_from_slice(&p[20..22]);
@@ -312,11 +477,98 @@ impl Nat {
   n.set_paused_ips(&[]);
   assert!(n.inbound(&mut q));
  }
- #[test]fn dns_forward(){assert!(dns_upstream(&[0u8;12],Ipv4Addr::new(1,1,1,1)).is_some());}
+ fn dhcp_opts(t:u8, mac:[u8;6], opts:&[(u8,&[u8])])->Vec<u8>{
+  let mut p=vec![0u8;300];p[0]=1;p[28..34].copy_from_slice(&mac);
+  p[236..240].copy_from_slice(&[99,130,83,99]);
+  let mut o=240; p[o]=53;p[o+1]=1;p[o+2]=t;o+=3;
+  for (c,v) in opts { p[o]=*c;p[o+1]=v.len() as u8;p[o+2..o+2+v.len()].copy_from_slice(v);o+=2+v.len(); }
+  p[o]=255;p
+ }
+ fn reply_type(r:&[u8])->u8{
+  let mut i=240; while i<r.len() { let c=r[i]; if c==255 {break;}
+   let l=r[i+1] as usize; if c==53 {return r[i+2];} i+=2+l; } 0
+ }
+ fn has_opt(r:&[u8], want:u8)->bool{
+  let mut i=240; while i<r.len() { let c=r[i]; if c==255 {break;}
+   let l=r[i+1] as usize; if c==want {return true;} i+=2+l; } false
+ }
+ #[test]fn dhcp_request_ip_lama_di_nak_bukan_ack_beda(){
+  // Klien INIT-REBOOT minta lease jaringan lama 192.168.5.100:
+  // NAK -> DISCOVER ulang di koneksi yang sama, bukan ACK IP
+  // berbeda yang ditolak Android (konek 2x).
+  let mut s=DhcpServer::default();
+  let r=s.handle(&dhcp_opts(3,[1,2,3,4,5,6],&[(50,&[192,168,5,100])])).unwrap();
+  assert_eq!(reply_type(&r),6);
+  assert_eq!(&r[16..20],&[0,0,0,0]);
+  assert!(s.leases_snapshot().is_empty());
+  // Sesudah NAK, DISCOVER langsung dapat OFFER sah.
+  let o=s.handle(&dhcp_opts(1,[1,2,3,4,5,6],&[])).unwrap();
+  assert_eq!(reply_type(&o),2);
+ }
+ #[test]fn dhcp_request_ip_pool_bebas_di_ack(){
+  let mut s=DhcpServer::default();
+  let r=s.handle(&dhcp_opts(3,[1,2,3,4,5,6],&[(50,&[192,168,50,150])])).unwrap();
+  assert_eq!(reply_type(&r),5);
+  assert_eq!(&r[16..20],&[192,168,50,150]);
+  // MAC lain minta IP yang sama -> NAK.
+  let r=s.handle(&dhcp_opts(3,[9,9,9,9,9,9],&[(50,&[192,168,50,150])])).unwrap();
+  assert_eq!(reply_type(&r),6);
+  // Server-id lain -> diam.
+  assert!(s.handle(&dhcp_opts(3,[1,2,3,4,5,6],
+   &[(50,&[192,168,50,150]),(54,&[192,168,50,2])])).is_none());
+ }
+ #[test]fn dhcp_inform_release_decline(){
+  let mut s=DhcpServer::default();
+  // INFORM: ACK opsi tanpa lease/alokasi.
+  let r=s.handle(&dhcp_opts(8,[1,2,3,4,5,6],&[])).unwrap();
+  assert_eq!(reply_type(&r),5);
+  assert!(has_opt(&r,6) && has_opt(&r,3) && !has_opt(&r,51));
+  assert!(s.leases_snapshot().is_empty());
+  // RELEASE membersihkan lease tanpa balasan.
+  assert!(s.handle(&dhcp_opts(1,[1,2,3,4,5,6],&[])).is_some());
+  assert_eq!(s.leases_snapshot().len(),1);
+  assert!(s.handle(&dhcp_opts(7,[1,2,3,4,5,6],&[])).is_none());
+  assert!(s.leases_snapshot().is_empty());
+  // DECLINE: IP tidak ditawarkan lagi ke klien berikutnya.
+  let o=s.handle(&dhcp_opts(1,[1,2,3,4,5,6],&[])).unwrap();
+  let declined=[o[16],o[17],o[18],o[19]];
+  assert!(s.handle(&dhcp_opts(4,[1,2,3,4,5,6],&[(50,&declined)])).is_none());
+  let o2=s.handle(&dhcp_opts(1,[9,9,9,9,9,9],&[])).unwrap();
+  assert_ne!(&o2[16..20],&declined);
+ }
+ #[test]fn dhcp_offer_opsi_lengkap_dan_hint(){
+  let mut s=DhcpServer::default();
+  // Hint option 50 bebas di pool dihormati.
+  let o=s.handle(&dhcp_opts(1,[1,2,3,4,5,6],&[(50,&[192,168,50,123])])).unwrap();
+  assert_eq!(&o[16..20],&[192,168,50,123]);
+  for opt in [1u8,3,6,28,51,54,58,59] { assert!(has_opt(&o,opt),"opsi {opt}"); }
+ }
+ #[test]fn dns_kandidat_upstream_dulu_fallback_publik(){
+  let gw=Ipv4Addr::new(192,168,50,1);
+  // DNS voucher 10.10.0.1 pertama, publik fallback, duplikat dan
+  // alamat subnet hotspot dibuang.
+  assert_eq!(
+   dns_candidates(gw,gw,&[Ipv4Addr::new(10,10,0,1),Ipv4Addr::new(192,168,50,1),
+    Ipv4Addr::new(1,1,1,1)]),
+   vec![Ipv4Addr::new(10,10,0,1),Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]);
+  // Tanpa DNS upstream: publik saja.
+  assert_eq!(dns_candidates(gw,gw,&[]),
+   vec![Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]);
+  // DNS eksplisit Pengaturan dihormati sendirian.
+  assert_eq!(dns_candidates(Ipv4Addr::new(94,140,14,14),gw,&[Ipv4Addr::new(10,10,0,1)]),
+   vec![Ipv4Addr::new(94,140,14,14)]);
+ }
+ #[test]fn dns_respons_harus_id_dan_qr_cocok(){
+  let q=[0x12,0x34,0x01,0x00,0,1,0,0,0,0,0,0];
+  let mut r=q; r[2]=0x81;
+  assert!(dns_response_matches(&q,&r));
+  r[0]=0x99; assert!(!dns_response_matches(&q,&r));
+  r=q; assert!(!dns_response_matches(&q,&r)); // QR belum terpasang
+ }
  #[test]fn filter_inbound_per_interface(){
   let f=nat_filter_forward(GATEWAY);
   // Layer NETWORK_FORWARD: inbound/outbound tidak sah (kode 87
-  // lapangan); audit: ifIdx juga dibuang dari filter
+  // lapangan); audit Neon: ifIdx juga dibuang dari filter
   // forward, capture dibatasi tcp/udp/icmp + src subnet.
   assert!(!f.contains("ifIdx"),"{f}");
   assert!(f.contains("ip and (tcp or udp or icmp)"),"{f}");

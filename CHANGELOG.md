@@ -4,6 +4,37 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.1.2] - 2026-12-31
+
+### Diperbaiki
+
+- Klien dapat internet di koneksi pertama: DHCP NAK untuk lease basi
+  dari jaringan lain (klien DISCOVER ulang di koneksi yang sama),
+  INFORM/RELEASE/DECLINE ditangani benar, pool penuh tidak memberi IP
+  duplikat.
+- DNS forwarder me-race DNS upstream WiFi melawan fallback publik
+  1.1.1.1/8.8.8.8 dan mendukung TCP DNS, supaya captive check pertama
+  tidak timeout di belakang portal voucher.
+- Crash stack overflow saat tabel klien ter-update (refresh ListView
+  bersarang) diperbaiki dengan guard refresh.
+
+## [0.1.1] - 2026-12-31
+
+### Ditambahkan
+
+- Watchdog upstream: probe gateway/DNS, reconnect profil WiFi yang
+  sama tanpa menyentuh sesi voucher, NAT diperbarui bila IP upstream
+  berubah, reboot otomatis anti-loop sebagai jalan terakhir.
+- Pemulihan otomatis radio yatim / runtime mati (Stop+Start bersih),
+  Start/Stop terkunci selama pemulihan.
+- CLI kontrol named pipe ke GUI: `start`, `stop`, `restart`,
+  `status`, `quit`.
+- Manifest `requireAdministrator` tertanam di exe.
+- DHCP retry saat gateway belum siap dan single-instance
+  Global/Local fail-closed.
+- Spawn perintah eksternal tanpa jendela terminal; Keluar dari tray
+  memastikan radio benar-benar mati.
+
 ## [0.1.0] - 2026-12-31
 
 Rilis pertama.

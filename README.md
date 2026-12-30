@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.1.0-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.1.2-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -55,8 +55,16 @@ old hardware with old GPU drivers.
   pool, lease time, and the DNS handed to clients.
 - **Anti-sleep + WLAN power saving off** while the hotspot is active
   (both optional).
-- **CLI** for diagnosis and automation: `start`, `stop`, `status`,
-  `clients`, `autostart on|off|status`.
+- **Upstream watchdog** — probes the gateway/DNS every 30 s, declares
+  an outage after ~90 s, reconnects the same saved WiFi profile (never
+  touches the voucher/captive-portal session), updates NAT if the
+  upstream IP changes, and can reboot as a last resort after ~10 min
+  with anti-loop cooldown.
+- **Self-recovery** — an orphaned radio (Started with no runtime) or a
+  dead runtime thread is recovered automatically with a clean
+  Stop+Start; Start/Stop stay locked while recovery runs.
+- **CLI** control via named pipe to the running GUI: `start`, `stop`,
+  `restart`, `status`, `quit`, `clients`, `autostart on|off|status`.
 - **Clear errors and logs** — every stage reports what failed with the
   Windows error code; log rotates at 1 MB.
 
@@ -67,9 +75,9 @@ old hardware with old GPU drivers.
   **Hosted Network** (`netsh wlan show drivers` →
   "Hosted network supported: Yes"). This is *not* Mobile Hotspot /
   Wi-Fi Direct. Many newer drivers dropped Hosted Network support.
-- **Administrator rights** to start/stop the hotspot and to install or
-  remove autostart. The GUI opens without admin and shows a banner with
-  a "Restart as Administrator" button.
+- **Administrator rights.** The exe embeds a `requireAdministrator`
+  manifest, so launching it shows a UAC prompt; the autostart task
+  (highest privileges) starts it without a prompt.
 - For Router mode: `WinDivert.dll` and `WinDivert64.sys` **next to the
   exe** (included in release packages). Without them, Router mode fails
   with a clear error; ICS mode does not need them.
@@ -85,8 +93,8 @@ old hardware with old GPU drivers.
    Do not move the exe after enabling autostart — Task Scheduler points
    at that exact path. If you must move it, toggle autostart off and on
    again from the new location.
-2. Right-click `hotspot-repeater.exe` → **Run as administrator** → Yes
-   on the UAC prompt.
+2. Run `hotspot-repeater.exe` and accept the UAC prompt (the exe
+   requests Administrator via its embedded manifest).
 3. Open **Settings**: set **SSID** (1–32 bytes) and **Password**
    (8–63 characters; empty by default, so this step is required), pick
    the **Upstream** adapter (or leave automatic Wi-Fi), then **Save**.
@@ -128,17 +136,22 @@ automation; run it from an **elevated** Command Prompt/PowerShell:
 ```text
 hotspot-repeater                 GUI + tray
 hotspot-repeater --autostart     GUI to tray, start hotspot if configured
-hotspot-repeater start --ssid <SSID> --key <passphrase> [--upstream <adapter name>]
+hotspot-repeater start [--ssid <SSID> --key <passphrase>] [--upstream <adapter name>]
 hotspot-repeater stop
-hotspot-repeater status
+hotspot-repeater restart
+hotspot-repeater status          exit 0 healthy / 1 cleanly off / 2 half-broken
+hotspot-repeater quit            stop hotspot, exit GUI (for swapping the exe)
 hotspot-repeater clients
 hotspot-repeater autostart on|off|status
 hotspot-repeater --help
 ```
 
-Note: CLI `start` writes its SSID/password/upstream into `config.json`
-(autostart toggles are preserved), so the next autostart uses those
-values. Re-save from the GUI if you want the GUI values back.
+CLI `start`/`stop`/`restart`/`status`/`quit` talk to the running GUI
+over a named pipe (`\\.\pipe\HotspotRepeaterControl`), because the GUI
+process owns the DHCP/DNS/NAT runtime. `start` with no flags uses the
+saved config and launches the GUI first if needed; it only reports
+success once the hotspot is proven healthy. Optional
+`--ssid`/`--key`/`--upstream` update the saved config.
 
 ### Configuration, state, and log files
 
@@ -153,18 +166,34 @@ bottom of the GUI):
 
 ## How it works
 
-```text
-                 upstream WiFi (voucher login on this laptop)
-                              │
-                        ┌─────┴──────┐
-                        │   laptop   │  Hotspot Repeater Rust
-                        │  Router NAT│  DHCP · DNS forwarder · NAT
-                        └─────┬──────┘
-                              │  Hosted Network SSID (your hotspot)
-                    ┌─────────┼─────────┐
-                  phone     laptop     TV …
-                  192.168.50.100–200, gateway 192.168.50.1
+```mermaid
+flowchart TB
+    Up["Upstream WiFi<br/>(voucher login on this laptop)"]
+    subgraph Laptop["Laptop — Hotspot Repeater Rust"]
+        Radio["Hosted Network radio<br/>your SSID, WPA2-PSK AES"]
+        DHCP["DHCP server<br/>UDP 67"]
+        DNS["DNS forwarder<br/>UDP/TCP 53"]
+        NAT["IPv4 NAT via WinDivert<br/>SNAT / DNAT"]
+        WD["Watchdog + self-recovery<br/>probe · reconnect · reboot"]
+    end
+    Phone["Phone"]
+    PC["Laptop"]
+    TV["TV"]
+
+    Up <--> NAT
+    NAT <--> Radio
+    Radio <--> Phone
+    Radio <--> PC
+    Radio <--> TV
+    Phone -. "lease 192.168.50.x" .-> DHCP
+    Phone -. "DNS via gateway" .-> DNS
+    DNS -->|"race: upstream DNS + 1.1.1.1 / 8.8.8.8"| Up
+    WD -. "monitors" .-> Up
+    WD -. "recovers" .-> Radio
 ```
+
+Clients get `192.168.50.100`–`192.168.50.200` by default, gateway
+`192.168.50.1` (pool and gateway are configurable).
 
 - **Radio**: legacy Windows Hosted Network (`WlanHostedNetwork*` APIs)
   with a persistent SSID/passphrase. The app does not write WLAN
@@ -173,8 +202,13 @@ bottom of the GUI):
 - **Router mode**: the hotspot adapter gets a static gateway IP
   (default `192.168.50.1/24`, configurable). A built-in DHCP server
   (UDP 67) leases from the configured pool (default
-  `192.168.50.100`–`192.168.50.200`, 24 h lease). A DNS forwarder
-  (UDP 53) answers clients when the advertised DNS is the gateway.
+  `192.168.50.100`–`192.168.50.200`, 24 h lease); a client asking for
+  a stale lease from another network gets a NAK so it re-discovers on
+  the same connection and gets internet on the first connect. A DNS
+  forwarder (UDP/TCP 53) answers clients when the advertised DNS is
+  the gateway, racing the upstream adapter's DNS against public
+  fallbacks (1.1.1.1 / 8.8.8.8) so voucher portals that block public
+  DNS do not break the first captive-portal check.
   IPv4 NAT runs in user space: WinDivert captures client packets,
   the app rewrites source/destination (SNAT/DNAT, ports 30000–44999)
   with correct checksums, and reinjects them. Per-client byte counters
@@ -201,8 +235,9 @@ bottom of the GUI):
 - **NAT is user-space.** Every client packet passes through the app via
   WinDivert; on very old CPUs this costs some throughput and CPU.
   Fragmented traffic and ICMP errors are handled conservatively.
-- **Upstream IP changes** (DHCP renew/reconnect) can stale the NAT
-  mapping until the hotspot is restarted.
+- **Upstream IP changes** (DHCP renew/reconnect) are handled by the
+  watchdog restarting the NAT branch with the new address; mappings
+  from before the change are dropped.
 - **Antivirus** may flag the WinDivert driver or the unsigned exe.
   WinDivert is a signed, widely used open-source driver; the exe is
   not code-signed.

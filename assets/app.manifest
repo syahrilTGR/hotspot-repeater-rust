@@ -1,5 +1,19 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- App ini tidak berguna tanpa Administrator (Hosted Network,
+       WinDivert, IP statis, forwarding). Elevasi ditanam di exe
+       supaya konsisten di semua jalur launch (shortcut Desktop,
+       CLI, Task Scheduler) dan tidak bergantung centang
+       Compatibility "Run as administrator" yang hilang tiap exe
+       diganti saat deploy. Task Scheduler Highest tetap jalan
+       tanpa prompt UAC; shortcut/terminal memunculkan UAC. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>

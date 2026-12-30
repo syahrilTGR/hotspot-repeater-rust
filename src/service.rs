@@ -9,18 +9,25 @@
 
 use crate::core::clients::{format_mac, new_client_macs, parse_mac, Client};
 use crate::core::config::{Config, Mode};
+use crate::core::watchdog::{
+    dns_probe_query, dns_probe_response_ok, format_reboot_marker, parse_reboot_marker,
+    parse_wlan_profile, reboot_allowed, Watchdog, WatchdogAction, REBOOT_AFTER_DOWN_CHECKS,
+    REBOOT_COOLDOWN_SECS,
+};
 use crate::core::hotspot::{start_hotspot, start_hotspot_router, stop_hotspot, IcsSharing, WinError, WlanHostedNetwork};
+use crate::core::control::{classify_health, Health};
 use crate::core::state::{
     block_sync_action, corrupt_quarantine_path, decide_retry, hotspot_subnet, merge_old_ics,
-    pick_upstream, reload_action, should_quarantine, stop_is_router, unresolved_quarantine_name, BlockSync,
-    ReloadAction,
-    AdapterChoice, AppPaths, Logger, PersistedState, RetryDecision,
+    pick_upstream, recovery_needed, reload_action, should_quarantine, stop_is_router,
+    unresolved_quarantine_name, BlockSync, ReloadAction, AdapterChoice, AppPaths, Logger,
+    PersistedState, RecoveryKind, RetryDecision,
 };
 use crate::win::{
-    adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, autostart_installed, hosted_adapter_index,
+    adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, autostart_installed,
+    hosted_adapter_index,
     install_autostart, is_admin, list_adapters, local_timestamp, remove_autostart,
-    disable_wlan_power_saving, AdapterInfo, AntiSleepGuard, RouterRuntime, SharingKind,
-    WinIcs, WinWlan,
+    disable_wlan_power_saving, run_quiet, AdapterInfo, AntiSleepGuard, RouterRuntime,
+    SharingKind, WinIcs, WinWlan,
 };
 use std::time::Duration;
 
@@ -58,6 +65,13 @@ pub struct Snapshot {
     pub last_error: Option<String>,
     /// Klien MAC baru sejak snapshot sebelumnya (notifikasi tray).
     pub new_clients: Vec<String>,
+    /// Pemulihan orphan otomatis belum selesai (percobaan
+    /// gagal, menunggu retry berkala): GUI mengunci Start/Stop
+    /// sampai pemulihan selesai/menyerah.
+    pub recovering: bool,
+    /// Runtime Router (DHCP/DNS/NAT) hidup di proses ini.
+    /// Radio Started tanpa ini = setengah jadi (stuck IP).
+    pub runtime_alive: bool,
 }
 
 pub struct Service {
@@ -74,6 +88,16 @@ pub struct Service {
     persisted: Option<PersistedState>,
     running: bool,
     upstream_down: bool,
+    /// Watchdog upstream: probe gateway/DNS berkala, deklarasi
+    /// putus, reconnect profil Wi-Fi, update IP NAT.
+    watchdog: Watchdog,
+    /// Profil Wi-Fi tersimpan upstream, ditangkap selagi sehat
+    /// untuk `netsh wlan connect` saat putus.
+    wlan_profile: Option<String>,
+    /// IP upstream terakhir yang dipakai NAT Router.
+    upstream_ip: Option<std::net::Ipv4Addr>,
+    /// Opsi config reboot otomatis eskalasi watchdog.
+    auto_reboot: bool,
     hotspot_down: bool,
     sharing_active: Option<bool>,
     autostart_installed: Option<bool>,
@@ -99,6 +123,21 @@ pub struct Service {
     /// status hotspot asli (dicoba lagi bila status_info gagal
     /// sesaat, bukan sekali lalu dilupakan).
     pending_state_verification: bool,
+    /// Cek orphan launch sudah dilakukan (radio Started tapi
+    /// runtime Router proses lama mati). Di-arm ulang bila state
+    /// baru diadopsi dari disk selagi runtime kita tidak ada.
+    orphan_check_done: bool,
+    /// Pemulihan orphan terdeteksi tapi belum berhasil: dicoba
+    /// lagi berkala terbatas, bukan tiap snapshot.
+    orphan_recovery_pending: bool,
+    orphan_attempts: u32,
+    orphan_last_attempt: Option<std::time::Instant>,
+    /// Stop yang sedang jalan adalah bagian pemulihan orphan,
+    /// bukan Stop manual: pending retry tidak dibatalkan.
+    in_orphan_recovery: bool,
+    /// Jenis pemulihan yang sedang pending (radio nyangkut vs
+    /// radio mati): menentukan Stop dulu atau Start langsung.
+    orphan_kind: Option<RecoveryKind>,
 }
 
 impl Service {
@@ -127,6 +166,10 @@ impl Service {
             persisted,
             running,
             upstream_down: false,
+            watchdog: Watchdog::default(),
+            wlan_profile: None,
+            upstream_ip: None,
+            auto_reboot: true,
             hotspot_down: false,
             sharing_active: None,
             autostart_installed: None,
@@ -139,6 +182,12 @@ impl Service {
             save_error: None,
             last_disk_state: None,
             pending_state_verification: true,
+            orphan_check_done: false,
+            orphan_recovery_pending: false,
+            orphan_attempts: 0,
+            orphan_last_attempt: None,
+            in_orphan_recovery: false,
+            orphan_kind: None,
         };
         service.last_disk_state = service.persisted.clone();
         if let Some(e) = load_error {
@@ -465,6 +514,183 @@ impl Service {
 
     /// Nyalakan hotspot + ICS dari konfigurasi, simpan state
     /// persisten (indeks ICS lama untuk restore) sesudah sukses.
+    /// Deteksi + pulihkan hotspot setengah jadi saat launch
+    /// dan selama jalan: radio Started tanpa runtime (orphan),
+    /// radio mati padahal state running + auto_start (deploy/
+    /// reboot/crash), atau runtime thread mati di tengah jalan.
+    /// Pemulihan memakai config tersimpan, tanpa klik manual.
+    /// Gagal dicoba lagi tiap 30 detik maks 5 kali, lalu
+    /// menyerah dengan log jelas (Stop/Start manual tetap
+    /// bisa). Radio aktif tanpa bukti state kita tidak disentuh.
+    fn maybe_recover_orphan(&mut self, on_recovery_start: &mut dyn FnMut()) {
+        if let Some(r) = &self.router {
+            if r.alive() {
+                self.orphan_recovery_pending = false;
+                self.orphan_kind = None;
+                // Hitungan percobaan hanya direset bila runtime
+                // terbukti hidup lama: runtime yang mati lagi
+                // sesaat sesudah pemulihan tidak boleh memicu
+                // Stop+Start flap tanpa batas.
+                if self
+                    .orphan_last_attempt
+                    .map(|t| t.elapsed() >= Duration::from_secs(600))
+                    .unwrap_or(true)
+                {
+                    self.orphan_attempts = 0;
+                }
+                return;
+            }
+            // Runtime ada tapi thread-nya mati: setengah jadi
+            // yang sama seperti orphan (radio Started, DHCP/NAT
+            // berhenti). Buang runtime mati dan pulihkan
+            // Stop+Start, jangan mengira sehat dari state.
+            self.log(
+                "RUNTIME MATI terdeteksi: thread DHCP/DNS/NAT berhenti                  selagi hotspot running; pulihkan otomatis Stop+Start bersih",
+            );
+            if let Some(mut r) = self.router.take() {
+                r.stop();
+            }
+            self.orphan_check_done = true;
+            self.orphan_recovery_pending = true;
+            self.orphan_kind = Some(RecoveryKind::OrphanRadio);
+            // orphan_attempts/last_attempt dipertahankan: gate
+            // 30 detik + maks 5 percobaan membatasi flap.
+        }
+        if !self.orphan_check_done {
+            let status = match self.wlan.status_info() {
+                Ok(st) => st,
+                Err(e) => {
+                    self.log(&format!(
+                        "cek pemulihan launch: status hotspot gagal, dicoba lagi: {e}"
+                    ));
+                    return;
+                }
+            };
+            self.orphan_check_done = true;
+            let auto_start = Config::load(&self.paths.config)
+                .map(|c| c.auto_start_hotspot)
+                .unwrap_or(false);
+            let kind = recovery_needed(
+                status.state == 2,
+                self.persisted.as_ref().map(|s| s.running).unwrap_or(false),
+                self.persisted.as_ref().and_then(|s| s.mode),
+                false,
+                auto_start,
+            );
+            let Some(kind) = kind else {
+                return;
+            };
+            match kind {
+                RecoveryKind::OrphanRadio => self.log(&format!(
+                    "ORPHAN terdeteksi saat launch: radio Started SSID {:?} {} klien, \
+                     state running mode Router, tapi runtime DHCP/DNS/NAT tidak jalan \
+                     di proses ini (app restart/pindah lokasi). Pulihkan otomatis \
+                     Stop+Start bersih",
+                    status.ssid, status.peers
+                )),
+                RecoveryKind::RadioOff => self.log(
+                    "RADIO MATI terdeteksi saat launch: state running mode Router \
+                     dan auto_start_hotspot aktif, tapi radio tidak Started \
+                     (deploy/reboot/crash). Start otomatis bersih, tanpa klik manual",
+                ),
+            }
+            self.orphan_recovery_pending = true;
+            self.orphan_kind = Some(kind);
+        } else if !self.orphan_recovery_pending {
+            return;
+        } else if self
+            .orphan_last_attempt
+            .map(|t| t.elapsed() < Duration::from_secs(30))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if self.orphan_attempts >= 5 {
+            self.orphan_recovery_pending = false;
+            self.orphan_kind = None;
+            self.log(
+                "PEMULIHAN otomatis menyerah sesudah 5 percobaan; \
+                 tekan Stop lalu Start manual",
+            );
+            self.info = Some(
+                "Hotspot setengah jadi dan pemulihan otomatis gagal. \
+                 Tekan Stop lalu Start."
+                    .to_string(),
+            );
+            return;
+        }
+        if !is_admin() {
+            self.orphan_recovery_pending = false;
+            self.orphan_kind = None;
+            self.log(
+                "PEMULIHAN terdeteksi tapi proses bukan Administrator; \
+                 pemulihan menunggu restart as Administrator",
+            );
+            self.info = Some(
+                "Hotspot setengah jadi. Restart as Administrator \
+                 untuk pemulihan otomatis."
+                    .to_string(),
+            );
+            return;
+        }
+        let cfg = match Config::load(&self.paths.config) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.orphan_recovery_pending = false;
+                self.orphan_kind = None;
+                self.log(&format!(
+                    "PEMULIHAN dibatalkan: config tersimpan tidak terbaca: {e}"
+                ));
+                self.last_error = Some(format!(
+                    "hotspot setengah jadi, config tidak terbaca untuk pemulihan: {e}"
+                ));
+                return;
+            }
+        };
+        self.orphan_attempts += 1;
+        self.orphan_last_attempt = Some(std::time::Instant::now());
+        let kind = self.orphan_kind.unwrap_or(RecoveryKind::OrphanRadio);
+        self.log(&format!(
+            "PEMULIHAN percobaan {} ({kind:?}): {} SSID {:?}",
+            self.orphan_attempts,
+            if kind == RecoveryKind::OrphanRadio { "Stop lalu Start" } else { "Start" },
+            cfg.ssid
+        ));
+        // Beri tahu GUI SEBELUM Stop+Start memblokir belasan
+        // detik: Start/Stop dikunci selama pemulihan berjalan,
+        // bukan baru sesudah snapshot berikutnya terkirim.
+        on_recovery_start();
+        if kind == RecoveryKind::OrphanRadio {
+            self.in_orphan_recovery = true;
+            let stop_result = self.stop();
+            self.in_orphan_recovery = false;
+            if let Err(e) = stop_result {
+                self.log(&format!(
+                    "PEMULIHAN Stop gagal, dicoba lagi berkala: {e}"
+                ));
+                return;
+            }
+        }
+        match self.start(&cfg) {
+            Ok(()) => {
+                self.orphan_recovery_pending = false;
+                self.orphan_attempts = 0;
+                self.orphan_kind = None;
+                self.log(
+                    "PEMULIHAN pulih: runtime DHCP/DNS/NAT hidup lagi",
+                );
+                self.info = Some(
+                    "Hotspot setengah jadi dipulihkan otomatis.".to_string(),
+                );
+            }
+            Err(e) => {
+                self.log(&format!(
+                    "PEMULIHAN Start gagal, dicoba lagi berkala: {e}"
+                ));
+            }
+        }
+    }
+
     pub fn start(&mut self, cfg: &Config) -> Result<(), WinError> {
         self.require_admin()?;
         self.reload_persisted();
@@ -554,7 +780,9 @@ impl Service {
                 std::sync::Arc::new(move |m| {
                     let _ = nat_logger.log_at(&local_timestamp(), &m);
                 });
-            match RouterRuntime::start(&hotspot_name, &upstream.name, hotspot_idx, upstream.index, upstream_ip, cfg.net.clone(), nat_log) {
+            let upstream_dns = adapter_dns_servers(upstream.index).unwrap_or_default();
+            self.log(&format!("DNS upstream adapter {}: {:?}", upstream.name, upstream_dns));
+            match RouterRuntime::start(&hotspot_name, &upstream.name, hotspot_idx, upstream.index, upstream_ip, upstream_dns, cfg.net.clone(), nat_log) {
                 Ok(r) => {
                     self.log(&format!(
                         "router runtime hidup: DHCP {}, DNS {}, NAT WinDivert terbuka, upstream {}",
@@ -627,6 +855,10 @@ impl Service {
         self.running = true;
         self.upstream_down = false;
         self.hotspot_down = false;
+        self.watchdog.reset();
+        self.auto_reboot = cfg.auto_reboot;
+        self.upstream_ip = self.router.as_ref().map(|r| r.upstream_ip());
+        self.capture_wlan_profile();
         self.sharing_active = Some(true);
         self.last_error = None;
         self.info = Some(if cfg.mode == Mode::Router {
@@ -659,6 +891,47 @@ impl Service {
             }
         }
         self.persisted = Some(state);
+        // Verifikasi pasca-start: "start sukses" tidak boleh
+        // diklaim dari API yang tidak error saja. Radio harus
+        // benar-benar Started dan thread runtime hidup; bila
+        // tidak, ini setengah jadi — bersihkan dan gagalkan
+        // Start supaya pemulihan/CLI tahu, bukan klien yang
+        // menemukan stuck IP/no internet duluan.
+        let mut verified = false;
+        for _ in 0..6 {
+            let radio_ok = self
+                .wlan
+                .status_info()
+                .map(|st| st.state == 2)
+                .unwrap_or(false);
+            let runtime_ok = cfg.mode != Mode::Router
+                || self.router.as_ref().map(|r| r.alive()).unwrap_or(false);
+            if radio_ok && runtime_ok {
+                verified = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !verified {
+            self.log(
+                "start GAGAL verifikasi: radio/runtime tidak terbukti hidup \
+                 sesudah Start; membersihkan supaya tidak setengah jadi",
+            );
+            // Stop pembersihan ini bukan Stop manual: retry
+            // pemulihan otomatis tidak boleh ikut dibatalkan.
+            let was_recovery = self.in_orphan_recovery;
+            self.in_orphan_recovery = true;
+            let _ = self.stop();
+            self.in_orphan_recovery = was_recovery;
+            let err = WinError::new(
+                "verifikasi start",
+                0,
+                "radio/runtime tidak terbukti hidup sesudah Start; \
+                 hotspot dibersihkan, coba Start lagi",
+            );
+            return self.fail("start: verifikasi", err);
+        }
+        self.log("start terverifikasi: radio Started, runtime hidup");
         Ok(())
     }
 
@@ -667,16 +940,26 @@ impl Service {
     /// tengah mempertahankan state supaya Stop bisa dicoba lagi.
     pub fn stop(&mut self) -> Result<(), WinError> {
         self.require_admin()?;
+        if !self.in_orphan_recovery {
+            // Stop manual/Keluar membatalkan retry pemulihan
+            // orphan: hotspot yang sengaja dimatikan tidak boleh
+            // dinyalakan lagi oleh snapshot berikutnya.
+            self.orphan_recovery_pending = false;
+            self.orphan_attempts = 0;
+            self.orphan_kind = None;
+        }
         // Adopsi state terbaru dari disk (CLI bisa saja start/stop
         // saat GUI terbuka); Stop juga jalur cleanup state korup.
         self.reload_persisted();
         self.log("stop diminta");
+        self.watchdog.reset();
+        self.upstream_ip = None;
         let has_router_runtime = self.router.is_some();
         if let Some(mut r) = self.router.take() { r.stop(); }
         self.anti_sleep = None;
         self.known_client_macs = None;
         // Mode Router: Stop TIDAK menyentuh COM ICS sama sekali
-        // (audit) — runtime Router + force_stop radio saja.
+        // (audit Neon) — runtime Router + force_stop radio saja.
         // Restore ICS lama dari sesi sebelumnya dipertahankan di
         // state untuk Stop jalur ICS berikutnya, bukan dieksekusi
         // diam-diam di sini.
@@ -690,13 +973,53 @@ impl Service {
         let pending_restore = self.persisted.as_ref().and_then(|s| s.old_ics_indices);
         let restore = if router_stop { None } else { pending_restore };
         let known_installed = self.ics.installed().is_some();
-        let result = if router_stop {
+        let mut result = if router_stop {
             self.wlan.force_stop()
         } else if known_installed {
             stop_hotspot(&mut self.wlan, &mut self.ics, restore)
         } else {
             self.stop_without_known_installed(restore)
         };
+        // Verifikasi radio benar-benar mati: Keluar/Stop tidak
+        // boleh mengaku bersih selagi hotspot masih broadcast tanpa
+        // runtime. Masih Started -> force_stop sekali lagi,
+        // tetap Started -> Stop gagal terlihat, app tidak keluar
+        // senyap. Status tidak terbaca tidak menggagalkan Stop
+        // yang API-nya sudah sukses, tapi terlog.
+        if result.is_ok() {
+            match self.wlan.status_info() {
+                Ok(st) if st.state == 2 => {
+                    self.log(
+                        "stop: radio masih Started sesudah force_stop, \
+                         mengulang force_stop",
+                    );
+                    result = self.wlan.force_stop().and_then(|()| {
+                        std::thread::sleep(Duration::from_millis(500));
+                        match self.wlan.status_info() {
+                            Ok(st2) if st2.state == 2 => Err(WinError::new(
+                                "verifikasi radio mati",
+                                0,
+                                "radio Hosted Network masih Started sesudah \
+                                 force_stop dua kali; hotspot belum mati bersih",
+                            )),
+                            Ok(_) => Ok(()),
+                            Err(e) => {
+                                self.log(&format!(
+                                    "stop: verifikasi radio tidak terbaca: {e}"
+                                ));
+                                Ok(())
+                            }
+                        }
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.log(&format!(
+                        "stop: verifikasi radio tidak terbaca: {e}"
+                    ));
+                }
+            }
+        }
         match result {
             Ok(()) => {
                 self.running = false;
@@ -868,13 +1191,20 @@ impl Service {
         }
     }
 
-    /// Cek berkala (tiap `UPSTREAM_CHECK_SECS` detik saat running):
-    /// upstream voucher putus -> hotspot tetap nyala, status
-    /// menampilkan upstream putus; upstream kembali tapi sharing
-    /// hilang -> ICS dipasang lagi. Tidak pernah panic/crash:
-    /// semua kegagalan dicatat dan dicoba lagi cek berikutnya.
+    /// Cek berkala (tiap `UPSTREAM_CHECK_SECS` detik saat
+    /// running): watchdog upstream probe gateway/DNS. Putus ->
+    /// log jelas + status GUI upstream putus, hotspot tetap
+    /// nyala. Reconnect HANYA bila asosiasi Wi-Fi benar-benar
+    /// putus (adapter down/tidak ada IP), memakai profil
+    /// tersimpan yang sama tanpa ganti MAC/identitas dan tanpa
+    /// menyentuh captive portal/sesi voucher (syarat Syahril:
+    /// watchdog tidak boleh bikin voucher login ulang). Bila
+    /// masih terasosiasi tapi gateway/DNS mati, TIDAK ada
+    /// disconnect/kick agresif — cukup deteksi+log+status,
+    /// pemulihan menunggu upstream kembali sendiri. IP upstream
+    /// berubah -> NAT Router diperbarui. Mode ICS: sharing
+    /// hilang sesudah upstream sehat dipasang lagi.
     pub fn check_upstream_and_retry(&mut self) {
-        if self.mode == Mode::Router { return; }
         if !self.running {
             return;
         }
@@ -892,7 +1222,82 @@ impl Service {
                 return;
             }
         };
-        let upstream_up = self.upstream_is_up(&adapters).unwrap_or(false);
+        let probe = self.probe_upstream(&adapters);
+        match self.watchdog.observe(probe.ok) {
+            WatchdogAction::DeclaredDown => {
+                self.upstream_down = true;
+                self.log(&format!(
+                    "WATCHDOG upstream PUTUS: {}. Hotspot tetap nyala; {}",
+                    probe.detail,
+                    if probe.associated {
+                        "masih terasosiasi, tidak reconnect agresif demi sesi voucher"
+                    } else {
+                        "mencoba asosiasi ulang profil tersimpan"
+                    }
+                ));
+                self.info = Some(
+                    "Upstream putus. Hotspot tetap nyala, menunggu upstream kembali."
+                        .to_string(),
+                );
+                if !probe.associated {
+                    self.reconnect_wlan();
+                }
+            }
+            WatchdogAction::Reconnect => {
+                if probe.associated {
+                    self.log(&format!(
+                        "WATCHDOG upstream masih putus: {}. Tetap menunggu tanpa disconnect (sesi voucher)",
+                        probe.detail
+                    ));
+                } else {
+                    self.log(&format!(
+                        "WATCHDOG upstream masih putus: {}. Asosiasi ulang profil tersimpan",
+                        probe.detail
+                    ));
+                    self.reconnect_wlan();
+                }
+            }
+            WatchdogAction::RebootDue => {
+                self.upstream_down = true;
+                self.escalate_reboot(&probe.detail);
+            }
+            WatchdogAction::Recovered => {
+                self.mark_healthy_since_reboot();
+                self.upstream_down = false;
+                self.log(&format!(
+                    "WATCHDOG upstream PULIH: {}",
+                    probe.detail
+                ));
+                self.info = Some("Upstream pulih.".to_string());
+                self.capture_wlan_profile();
+                self.sync_nat_upstream_ip(probe.ip);
+            }
+            WatchdogAction::None => {
+                if probe.ok {
+                    self.mark_healthy_since_reboot();
+                    self.upstream_down = false;
+                    self.capture_wlan_profile();
+                    self.sync_nat_upstream_ip(probe.ip);
+                } else if self.watchdog.is_down() {
+                    self.upstream_down = true;
+                }
+            }
+        }
+        if self.mode == Mode::Router {
+            if self.running && !hotspot_active {
+                if !self.hotspot_down {
+                    self.log(
+                        "hotspot mati di luar aplikasi; tekan Stop lalu Start untuk menyalakan lagi",
+                    );
+                }
+                self.hotspot_down = true;
+            } else if hotspot_active {
+                self.hotspot_down = false;
+            }
+            return;
+        }
+        // Mode ICS: keputusan lama, tapi upstream_up dari probe
+        // watchdog (gateway/DNS menjawab), bukan sekadar adapter up.
         let sharing = match self.ics.active_sharing() {
             Ok(active) => {
                 let installed = self.ics.installed().or_else(|| {
@@ -911,22 +1316,11 @@ impl Service {
             }
         };
         self.sharing_active = sharing;
-        match decide_retry(self.running, hotspot_active, upstream_up, sharing) {
+        match decide_retry(self.running, hotspot_active, probe.ok, sharing) {
             RetryDecision::NotRunning | RetryDecision::Ok => {
-                if self.upstream_down && upstream_up {
-                    self.log("upstream kembali, sharing ICS aktif");
-                    self.info = Some("Upstream kembali, ICS aktif lagi.".to_string());
-                }
-                self.upstream_down = false;
                 self.hotspot_down = false;
             }
             RetryDecision::UpstreamDown => {
-                if !self.upstream_down {
-                    self.log(
-                        "upstream putus: hotspot tetap nyala, ICS dicoba lagi berkala",
-                    );
-                }
-                self.upstream_down = true;
                 self.hotspot_down = false;
             }
             RetryDecision::HotspotDown => {
@@ -939,7 +1333,6 @@ impl Service {
                 self.hotspot_down = true;
             }
             RetryDecision::ReenableIcs => {
-                self.upstream_down = false;
                 self.hotspot_down = false;
                 let pair = self.ics.installed().or_else(|| {
                     self.persisted.as_ref().and_then(|s| s.installed_ics)
@@ -970,6 +1363,251 @@ impl Service {
             }
         }
     }
+
+    /// Terapkan opsi reboot otomatis ke watchdog hidup.
+    pub fn set_auto_reboot(&mut self, enabled: bool) {
+        self.auto_reboot = enabled;
+        self.log(&format!("reboot otomatis watchdog: {enabled}"));
+    }
+
+    fn reboot_marker_path(&self) -> std::path::PathBuf {
+        self.paths.dir.join("watchdog-reboot.txt")
+    }
+
+    /// Catat upstream pernah sehat sesudah reboot otomatis
+    /// terakhir (syarat anti-loop reboot berikutnya).
+    fn mark_healthy_since_reboot(&self) {
+        let path = self.reboot_marker_path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some((secs, false)) = parse_reboot_marker(&text) {
+                let _ = std::fs::write(&path, format_reboot_marker(secs, true));
+                self.log("watchdog: upstream sehat sesudah reboot otomatis terakhir");
+            }
+        }
+    }
+
+    /// Eskalasi terakhir: reboot Windows sesudah upstream putus
+    /// melewati ambang, bila config mengizinkan dan cooldown
+    /// anti-loop lolos. Marker ditulis SEBELUM shutdown supaya
+    /// cooldown bertahan lintas boot; autostart + auto-start
+    /// memulihkan hotspot sesudah boot. Grace 30 detik bisa
+    /// dibatalkan `shutdown /a`.
+    fn escalate_reboot(&mut self, detail: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let marker = std::fs::read_to_string(self.reboot_marker_path())
+            .ok()
+            .and_then(|t| parse_reboot_marker(&t));
+        let secs_since = marker.map(|(secs, _)| now.saturating_sub(secs));
+        let healthy_since = marker.map(|(_, h)| h).unwrap_or(false);
+        if !reboot_allowed(self.auto_reboot, secs_since, healthy_since) {
+            self.log(&format!(
+                "WATCHDOG reboot otomatis TIDAK dijalankan: config={}, sejak reboot terakhir {:?} detik (cooldown {} detik), sehat sejak reboot terakhir={}. Upstream: {}",
+                self.auto_reboot, secs_since, REBOOT_COOLDOWN_SECS, healthy_since, detail
+            ));
+            self.info = Some(
+                "Upstream putus lama; reboot otomatis ditahan config/cooldown."
+                    .to_string(),
+            );
+            return;
+        }
+        let reason = format!(
+            "upstream putus {} cek beruntun sesudah dinyatakan putus: {}",
+            REBOOT_AFTER_DOWN_CHECKS, detail
+        );
+        self.log(&format!("WATCHDOG REBOOT OTOMATIS dalam 30 detik: {reason}"));
+        self.info = Some(format!(
+            "Reboot otomatis dalam 30 detik: {reason}. Batalkan dengan shutdown /a."
+        ));
+        if let Err(e) = std::fs::write(
+            self.reboot_marker_path(),
+            format_reboot_marker(now, false),
+        ) {
+            // Tanpa marker anti-loop tidak terjamin: jangan reboot.
+            self.log(&format!(
+                "WATCHDOG reboot dibatalkan: marker anti-loop gagal ditulis: {e}"
+            ));
+            return;
+        }
+        match run_quiet(
+            "shutdown",
+            &[
+                "/r",
+                "/t",
+                "30",
+                "/c",
+                "Hotspot Repeater Rust: upstream Wi-Fi putus lama, reboot pemulihan otomatis. Batalkan: shutdown /a",
+            ],
+        ) {
+            Ok(out) if out.status.success() => {
+                self.log("WATCHDOG shutdown /r /t 30 terjadwal");
+            }
+            Ok(out) => self.log(&format!(
+                "WATCHDOG shutdown GAGAL: {} {}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => self.log(&format!("WATCHDOG shutdown GAGAL dijalankan: {e}")),
+        }
+    }
+
+    /// Probe upstream: adapter up + punya IP + (ping gateway
+    /// menjawab ATAU DNS publik menjawab). Adapter up/IP lama
+    /// saja tidak cukup (kejadian 31 Des: IP menempel, gateway
+    /// mati berjam-jam tanpa log).
+    fn probe_upstream(&self, adapters: &[AdapterInfo]) -> UpstreamProbe {
+        let state = self.persisted.as_ref();
+        let idx = state.and_then(|s| s.upstream_idx);
+        // Nama dulu: indeks adapter bisa berubah sesudah reboot,
+        // nama koneksi stabil.
+        let adapter = state
+            .and_then(|s| s.upstream_name.as_ref())
+            .and_then(|name| {
+                adapters.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+            })
+            .or_else(|| idx.and_then(|i| adapters.iter().find(|a| a.index == i)));
+        let Some(adapter) = adapter else {
+            return UpstreamProbe {
+                ok: false,
+                associated: false,
+                ip: None,
+                detail: "adapter upstream tidak ditemukan".to_string(),
+            };
+        };
+        let ip = adapter_ipv4_address(adapter.index).ok().flatten();
+        if !adapter.is_up || ip.is_none() {
+            return UpstreamProbe {
+                ok: false,
+                associated: false,
+                ip,
+                detail: format!(
+                    "adapter {} {} IP {:?}",
+                    adapter.name,
+                    if adapter.is_up { "up" } else { "down" },
+                    ip
+                ),
+            };
+        }
+        let ip = ip.unwrap();
+        let gateway = adapter_gateway(adapter.index).ok().flatten();
+        let ping_ok = gateway.map(ping_gateway);
+        if ping_ok == Some(true) {
+            return UpstreamProbe {
+                ok: true,
+                associated: true,
+                ip: Some(ip),
+                detail: format!("{} IP {ip}, gateway {:?} menjawab ping", adapter.name, gateway),
+            };
+        }
+        let dns_servers = adapter_dns_servers(adapter.index).unwrap_or_default();
+        let dns_ok = dns_probe(&dns_servers);
+        UpstreamProbe {
+            ok: dns_ok,
+            associated: true,
+            ip: Some(ip),
+            detail: format!(
+                "{} IP {ip}, gateway {:?} ping {}, DNS upstream {:?}/publik {}",
+                adapter.name,
+                gateway,
+                match ping_ok {
+                    Some(true) => "ok",
+                    Some(false) => "gagal",
+                    None => "tidak diketahui",
+                },
+                dns_servers,
+                if dns_ok { "ok" } else { "gagal" }
+            ),
+        }
+    }
+
+    /// Tangkap profil Wi-Fi tersimpan selagi sehat. Hanya
+    /// membaca `netsh wlan show interfaces`; tidak mengubah
+    /// asosiasi/sesi apa pun.
+    fn capture_wlan_profile(&mut self) {
+        if let Ok(out) = run_quiet("netsh", &["wlan", "show", "interfaces"]) {
+            if let Some(profile) =
+                parse_wlan_profile(&String::from_utf8_lossy(&out.stdout))
+            {
+                if self.wlan_profile.as_deref() != Some(profile.as_str()) {
+                    self.log(&format!("profil Wi-Fi upstream tersimpan: {profile:?}"));
+                    self.wlan_profile = Some(profile);
+                }
+            }
+        }
+    }
+
+    /// Asosiasi ulang profil tersimpan yang sama. HANYA dipanggil
+    /// saat asosiasi benar-benar putus. Tanpa disconnect, tanpa
+    /// ganti MAC/identitas, tanpa menyentuh captive portal:
+    /// sesi voucher berbasis MAC yang sama tetap berlaku.
+    fn reconnect_wlan(&mut self) {
+        let Some(profile) = self.wlan_profile.clone() else {
+            self.log(
+                "WATCHDOG reconnect dilewati: profil Wi-Fi tersimpan belum tertangkap",
+            );
+            return;
+        };
+        let interface = self
+            .persisted
+            .as_ref()
+            .and_then(|s| s.upstream_name.clone())
+            .unwrap_or_else(|| "Wi-Fi".to_string());
+        match run_quiet(
+            "netsh",
+            &[
+                "wlan",
+                "connect",
+                &format!("name={profile}"),
+                &format!("interface={interface}"),
+            ],
+        ) {
+            Ok(out) => self.log(&format!(
+                "WATCHDOG netsh wlan connect profil {profile:?} interface {interface:?}: {}",
+                String::from_utf8_lossy(&out.stdout).trim()
+            )),
+            Err(e) => self.log(&format!("WATCHDOG netsh wlan connect GAGAL: {e}")),
+        }
+    }
+
+    /// IP upstream berubah (DHCP renew/reconnect): NAT Router
+    /// mengikuti tanpa restart hotspot/DHCP/DNS.
+    fn sync_nat_upstream_ip(&mut self, ip: Option<std::net::Ipv4Addr>) {
+        // Kandidat DNS forwarder mengikuti DNS adapter upstream
+        // terkini walau IP tidak berubah (renew bisa mengganti
+        // DNS saja).
+        if let (Some(router), Some(idx)) = (
+            self.router.as_ref(),
+            self.persisted.as_ref().and_then(|s| s.upstream_idx),
+        ) {
+            let shared = crate::core::config::Config::load(&self.paths.config)
+                .ok()
+                .and_then(|c| c.net.dns.parse().ok())
+                .unwrap_or(crate::core::router::GATEWAY);
+            let upstream_dns = adapter_dns_servers(idx).unwrap_or_default();
+            router.set_upstream_dns(shared, &upstream_dns);
+        }
+        let Some(ip) = ip else { return };
+        if self.upstream_ip == Some(ip) {
+            return;
+        }
+        if let Some(router) = self.router.as_mut() {
+            match router.set_upstream_ip(ip) {
+                Ok(true) => {
+                    self.log(&format!("WATCHDOG NAT upstream IP diperbarui ke {ip}"));
+                    self.upstream_ip = Some(ip);
+                }
+                Ok(false) => self.upstream_ip = Some(ip),
+                Err(e) => self.log(&format!(
+                    "WATCHDOG update NAT upstream IP ke {ip} GAGAL: {e}"
+                )),
+            }
+        } else {
+            self.upstream_ip = Some(ip);
+        }
+    }
+
 
     fn upstream_is_up(&self, adapters: &[AdapterInfo]) -> Option<bool> {
         let state = self.persisted.as_ref()?;
@@ -1008,9 +1646,31 @@ impl Service {
     }
 
     pub fn snapshot(&mut self) -> Snapshot {
+        self.snapshot_with_recovery_notice(&mut || {})
+    }
+
+    /// Snapshot dengan pemberitahuan tepat sebelum pemulihan
+    /// orphan mulai memblokir worker (GUI mengunci Start/Stop
+    /// selama pemulihan berjalan).
+    pub fn snapshot_with_recovery_notice(
+        &mut self,
+        on_recovery_start: &mut dyn FnMut(),
+    ) -> Snapshot {
         // CLI bisa mengubah state.json saat GUI terbuka; snapshot
         // berkala mengadopsi perubahan itu (running/restore/ICS).
-        let _adopted_changed = self.reload_persisted();
+        let adopted_changed = self.reload_persisted();
+        if adopted_changed && self.router.is_none() {
+            // State baru dari proses lain: arm ulang cek orphan
+            // (runtime proses itu bisa mati meninggalkan radio).
+            self.orphan_check_done = false;
+            self.orphan_recovery_pending = false;
+            self.orphan_attempts = 0;
+            self.orphan_last_attempt = None;
+        }
+        // Launch/pemulihan orphan sebelum snapshot dihitung,
+        // supaya snapshot pertama sudah keadaan sesudah pulih
+        // dan auto-start GUI tidak double Start.
+        self.maybe_recover_orphan(on_recovery_start);
         let adapters = list_adapters().unwrap_or_else(|e| {
             self.log(&format!("refresh: daftar adapter gagal: {e}"));
             Vec::new()
@@ -1136,7 +1796,12 @@ impl Service {
         Snapshot {
             is_admin: is_admin(),
             running: self.running,
+            // Radio Started selalu bisa (dan saat Keluar wajib)
+            // dimatikan, walau state persisten sudah absen:
+            // keluar app tidak boleh meninggalkan hotspot broadcast
+            // tanpa runtime/internet.
             can_stop: self.running
+                || hotspot_state == Some(2)
                 || self.persisted.is_some()
                 || self.state_load_error.is_some(),
             hotspot_state,
@@ -1158,7 +1823,50 @@ impl Service {
             info: self.info.clone(),
             last_error: self.last_error.clone(),
             new_clients,
+            recovering: self.orphan_recovery_pending,
+            runtime_alive: self.router.as_ref().map(|r| r.alive()).unwrap_or(false),
         }
+    }
+
+    /// Ringkasan status satu blok teks untuk CLI `status`
+    /// (lewat pipe kontrol maupun langsung): bukti radio,
+    /// runtime, dan state disebut terpisah supaya setengah jadi
+    /// terbaca, bukan disembunyikan di balik "Started".
+    pub fn status_summary(&mut self) -> (Health, String) {
+        let snap = self.snapshot();
+        let radio_active = snap.hotspot_state == Some(2);
+        let persisted_running = self
+            .persisted
+            .as_ref()
+            .map(|s| s.running)
+            .unwrap_or(false);
+        let health = classify_health(radio_active, snap.runtime_alive, persisted_running);
+        let health_text = match health {
+            Health::Healthy => "sehat",
+            Health::Stopped => "mati bersih",
+            Health::HalfBroken => "SETENGAH JADI (radio/runtime/state tidak sepakat)",
+        };
+        let mut out = format!(
+            "pid={} versi={}\nkeadaan={health_text}\nradio={} ssid={:?} klien_peer={}\nruntime_router={}\nstate_running={} mode={:?}\nupstream={:?} upstream_down={}\nklien_terdaftar={}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION"),
+            if radio_active { "Started" } else { "tidak Started" },
+            snap.active_ssid,
+            snap.peers,
+            if snap.runtime_alive { "hidup" } else { "tidak jalan" },
+            persisted_running,
+            self.mode,
+            snap.upstream_name,
+            snap.upstream_down,
+            snap.clients.len(),
+        );
+        if snap.recovering {
+            out.push_str("\npemulihan_otomatis=berjalan/menunggu retry");
+        }
+        if let Some(e) = &snap.last_error {
+            out.push_str(&format!("\nerror_terakhir={e}"));
+        }
+        (health, out)
     }
 }
 
@@ -1227,4 +1935,46 @@ fn materialize_hosted_adapter(
             "adapter virtual hilang lagi sesudah dimunculkan",
         )
     })
+}
+
+/// Hasil satu probe watchdog upstream.
+struct UpstreamProbe {
+    ok: bool,
+    /// Masih terasosiasi (adapter up + punya IP). Reconnect
+    /// hanya boleh saat false; associated tapi gateway mati
+    /// tidak di-kick demi sesi voucher.
+    associated: bool,
+    ip: Option<std::net::Ipv4Addr>,
+    detail: String,
+}
+
+/// Ping gateway sekali; sah hanya bila balasan membawa TTL
+/// (ping.exe exit 0 juga untuk destination unreachable).
+fn ping_gateway(gateway: std::net::Ipv4Addr) -> bool {
+    run_quiet("ping", &["-n", "1", "-w", "1000", &gateway.to_string()])
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("TTL="))
+        .unwrap_or(false)
+}
+
+/// Query DNS UDP ke DNS upstream adapter dulu lalu 1.1.1.1
+/// (portal voucher bisa memblokir DNS publik); sah bila respons
+/// id+QR cocok. RCODE apa pun diterima.
+fn dns_probe(upstream_dns: &[std::net::Ipv4Addr]) -> bool {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return false;
+    };
+    let mut candidates: Vec<Ipv4Addr> = upstream_dns.to_vec();
+    if !candidates.contains(&Ipv4Addr::new(1, 1, 1, 1)) {
+        candidates.push(Ipv4Addr::new(1, 1, 1, 1));
+    }
+    for cand in &candidates {
+        let _ = sock.send_to(&dns_probe_query(), (*cand, 53));
+    }
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
+    let mut buf = [0u8; 512];
+    match sock.recv_from(&mut buf) {
+        Ok((n, _)) => dns_probe_response_ok(&buf[..n]),
+        Err(_) => false,
+    }
 }

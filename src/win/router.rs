@@ -4,7 +4,7 @@
 use crate::core::config::RouterNet;
 use crate::core::hotspot::WinError;
 use crate::core::router::{
-    addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_msg_name, dhcp_msg_type, dns_upstream, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, GATEWAY,
+    addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, GATEWAY,
     NatCounters,
 };
 use std::ffi::CString;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// socket() mentah WinSock: tanpa WSAStartup lebih dulu,
 /// socket() gagal WSANOTINITIALISED (10093). Dulu WSAStartup
 /// terpicu implisit oleh UdpSocket::connect penebak upstream_ip;
-/// jalur itu dihapus (audit) sehingga Start gagal 10093.
+/// jalur itu dihapus (audit Neon) sehingga Start gagal 10093.
 /// Guard dipegang RouterRuntime dan di-drop paling akhir
 /// (field terakhir), sesudah thread DHCP/DNS di-join di stop().
 struct WsaGuard;
@@ -44,9 +44,24 @@ pub struct RouterRuntime {
     dhcp_server: Arc<std::sync::Mutex<DhcpServer>>,
     paused_macs: Arc<std::sync::Mutex<std::collections::HashSet<[u8;6]>>>,
     nat: Arc<std::sync::Mutex<Nat>>,
+    counters: Arc<std::sync::Mutex<NatCounters>>,
     stop: Arc<AtomicBool>,
+    /// Stop khusus thread NAT: IP upstream berubah me-restart
+    /// cabang NAT (filter NETWORK menunjuk IP lama) tanpa
+    /// menyentuh DHCP/DNS/radio.
+    nat_stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    nat_threads: Vec<std::thread::JoinHandle<()>>,
     divert: Vec<(Divert, Handle)>,
+    div: Divert,
+    hotspot_idx: u32,
+    upstream_idx: u32,
+    upstream_ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+    /// Kandidat DNS forwarder (upstream Wi-Fi dulu, fallback
+    /// publik); diperbarui watchdog bila DNS upstream berubah.
+    dns_candidates: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    log: Arc<dyn Fn(String) + Send + Sync>,
     pub dhcp_addr: std::net::SocketAddr,
     pub dns_addr: std::net::SocketAddr,
     // Field terakhir: WSACleanup sesudah socket/thread mati.
@@ -59,6 +74,7 @@ impl RouterRuntime {
         hotspot_idx: u32,
         upstream_idx: u32,
         upstream_ip: Ipv4Addr,
+        upstream_dns: Vec<Ipv4Addr>,
         net: RouterNet,
         log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, WinError> {
@@ -103,9 +119,35 @@ impl RouterRuntime {
                                 // socket wildcard membiarkan Windows memilih
                                 // egress (bisa upstream) -> OFFER hilang,
                                 // klien stuck obtaining IP (intermiten).
-                                match send_on_interface(&dhcp, &r, hotspot_idx, gateway) {
-                                    Ok(sent) => log(format!("DHCP kirim {rt} yiaddr={yi} via ifIdx={hotspot_idx} ({sent} byte)")),
-                                    Err(e) => log(format!("DHCP kirim {rt} yiaddr={yi} GAGAL kode {e}")),
+                                // Retry kirim sesaat: thread ini hidup
+                                // SEBELUM IP statis gateway dipasang
+                                // (sengaja, supaya DISCOVER awal tidak
+                                // hilang), jadi balasan pertama saat
+                                // Start/orphan recovery bisa gagal
+                                // 10049 karena alamat sumber gateway
+                                // belum ada/tentative di adapter.
+                                // Coba ulang maks ~5 detik; klien yang
+                                // REQUEST-nya dibalas terlambat tetap
+                                // dapat ACK yang sama, bukan menunggu
+                                // retransmit-nya sendiri.
+                                let mut attempt = 0u32;
+                                let result = loop {
+                                    match send_on_interface(&dhcp, &r, hotspot_idx, gateway) {
+                                        Ok(sent) => break Ok((sent, attempt)),
+                                        Err(e) if dhcp_send_retryable(e)
+                                            && attempt < 25
+                                            && !stop.load(Ordering::Relaxed) =>
+                                        {
+                                            attempt += 1;
+                                            std::thread::sleep(std::time::Duration::from_millis(200));
+                                        }
+                                        Err(e) => break Err((e, attempt)),
+                                    }
+                                };
+                                match result {
+                                    Ok((sent, 0)) => log(format!("DHCP kirim {rt} yiaddr={yi} via ifIdx={hotspot_idx} ({sent} byte)")),
+                                    Ok((sent, n)) => log(format!("DHCP kirim {rt} yiaddr={yi} via ifIdx={hotspot_idx} ({sent} byte, sesudah {n} retry gateway siap)")),
+                                    Err((e, n)) => log(format!("DHCP kirim {rt} yiaddr={yi} GAGAL kode {e} sesudah {n} retry")),
                                 }
                             }
                             None => log(format!("DHCP drop: handle menolak {} MAC {mac}", t.map(dhcp_msg_name).unwrap_or("BUKAN-DHCP"))),
@@ -127,7 +169,7 @@ impl RouterRuntime {
         // IPv4 forwarding kedua adapter WAJIB aktif supaya paket
         // klien masuk layer NETWORK_FORWARD dan balasan DNAT
         // bisa diteruskan ke subnet hotspot. Tanpa ini capture
-        // forward kosong walau filter benar (audit).
+        // forward kosong walau filter benar (audit Neon).
         for name in [hotspot_name, upstream_name] {
             if let Err(e) = enable_ipv4_forwarding(name) {
                 stop.store(true, Ordering::Relaxed);
@@ -161,24 +203,212 @@ impl RouterRuntime {
                 return Err(WinError::new("NAT router WinDivert", 0, "WinDivert.dll tidak termuat dari folder exe"));
             }
         };
-        // Dua handle: FORWARD (layer 1) menangkap unicast klien
-        // passing-through untuk SNAT; NETWORK (layer 0) menangkap
-        // balasan dst IP publik lokal untuk DNAT. Satu handle
-        // NETWORK saja tidak pernah melihat paket klien ke
-        // internet (lapangan 23:34 snat=0).
+        let shared_dns: Ipv4Addr = net.dns.parse().unwrap_or(gateway);
+        let dns_candidates = Arc::new(std::sync::Mutex::new(
+            dns_candidates(shared_dns, gateway, &upstream_dns)));
+        log(format!("DNS forwarder kandidat upstream: {:?}",
+            dns_candidates.lock().unwrap_or_else(|e| e.into_inner())));
+        { let stop = stop.clone(); let dns_net = net.clone();
+          let dns_candidates = dns_candidates.clone(); let log = log.clone();
+          threads.push(std::thread::spawn(move || {
+            let _ = dns.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let dns = Arc::new(dns);
+            // Query dilayani thread sendiri (terbatas 32): versi
+            // single-thread memblokir sampai 3 detik per query
+            // upstream lambat, query klien lain (termasuk cek
+            // captive portal Android) antre di belakangnya dan
+            // klien membaca "no internet" walau NAT sehat.
+            let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((n, peer)) = dns.recv_from(&mut buf) {
+                    // Hanya layani subnet hotspot.
+                    let gw = dns_net.gateway_ip().unwrap_or(GATEWAY);
+                    let from_hotspot = matches!(peer.ip(), std::net::IpAddr::V4(v) if v.octets()[..3] == gw.octets()[..3]);
+                    if !from_hotspot || n < 12 { continue; }
+                    if in_flight.load(Ordering::Relaxed) >= 32 { continue; }
+                    in_flight.fetch_add(1, Ordering::Relaxed);
+                    let dns = dns.clone();
+                    let in_flight = in_flight.clone();
+                    let candidates = dns_candidates.lock()
+                        .unwrap_or_else(|e| e.into_inner()).clone();
+                    let query = buf[..n].to_vec();
+                    std::thread::spawn(move || {
+                        // Race semua kandidat sekaligus (DNS
+                        // voucher + publik): yang menjawab sah
+                        // pertama menang. Query pertama klien
+                        // (captive check) tidak menunggu timeout
+                        // kandidat yang diblokir portal.
+                        if let Ok(out) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+                            for cand in &candidates {
+                                let _ = out.send_to(&query, (*cand, 53));
+                            }
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_millis(2500);
+                            let mut rb = [0u8; 4096];
+                            loop {
+                                let Some(remain) = deadline.checked_duration_since(
+                                    std::time::Instant::now()) else { break };
+                                let _ = out.set_read_timeout(Some(remain));
+                                match out.recv_from(&mut rb) {
+                                    Ok((m, from)) => {
+                                        let from_cand = matches!(from.ip(),
+                                            std::net::IpAddr::V4(v) if candidates.contains(&v));
+                                        if from_cand && dns_response_matches(&query, &rb[..m]) {
+                                            let _ = dns.send_to(&rb[..m], peer);
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        in_flight.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            }
+            log("DNS thread berhenti".into());
+        })); }
+        // TCP DNS 53: respons UDP terpotong (TC) membuat klien
+        // retry lewat TCP ke gateway; tanpa listener ini query
+        // gagal dan captive check bisa membaca no internet.
+        // Bind gagal (mis. SharedAccess memegang 53) hanya terlog,
+        // UDP tetap jalan.
+        match bind_tcp_listener(53) {
+            Ok(listener) => {
+                let stop = stop.clone(); let dns_net = net.clone();
+                let dns_candidates = dns_candidates.clone(); let log = log.clone();
+                threads.push(std::thread::spawn(move || {
+                    let _ = listener.set_nonblocking(true);
+                    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    log("DNS TCP listener hidup: 0.0.0.0:53".into());
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((mut stream, peer)) => {
+                                let gw = dns_net.gateway_ip().unwrap_or(GATEWAY);
+                                let from_hotspot = matches!(peer.ip(),
+                                    std::net::IpAddr::V4(v) if v.octets()[..3] == gw.octets()[..3]);
+                                if !from_hotspot
+                                    || in_flight.load(Ordering::Relaxed) >= 32 { continue; }
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                let in_flight = in_flight.clone();
+                                let candidates = dns_candidates.lock()
+                                    .unwrap_or_else(|e| e.into_inner()).clone();
+                                std::thread::spawn(move || {
+                                    use std::io::{Read, Write};
+                                    let _ = stream.set_read_timeout(
+                                        Some(std::time::Duration::from_secs(3)));
+                                    let _ = stream.set_write_timeout(
+                                        Some(std::time::Duration::from_secs(3)));
+                                    let mut len_buf = [0u8; 2];
+                                    if stream.read_exact(&mut len_buf).is_ok() {
+                                        let qlen = u16::from_be_bytes(len_buf) as usize;
+                                        let mut query = vec![0u8; qlen];
+                                        if qlen >= 12 && qlen <= 4096
+                                            && stream.read_exact(&mut query).is_ok() {
+                                            for cand in &candidates {
+                                                let addr = std::net::SocketAddr::from((*cand, 53));
+                                                let Ok(mut up) = std::net::TcpStream::connect_timeout(
+                                                    &addr, std::time::Duration::from_millis(1500))
+                                                else { continue };
+                                                let _ = up.set_read_timeout(
+                                                    Some(std::time::Duration::from_secs(3)));
+                                                if up.write_all(&len_buf).is_err()
+                                                    || up.write_all(&query).is_err() { continue; }
+                                                let mut rlen_buf = [0u8; 2];
+                                                if up.read_exact(&mut rlen_buf).is_err() { continue; }
+                                                let rlen = u16::from_be_bytes(rlen_buf) as usize;
+                                                let mut resp = vec![0u8; rlen];
+                                                if rlen >= 12 && rlen <= 65535
+                                                    && up.read_exact(&mut resp).is_ok()
+                                                    && dns_response_matches(&query, &resp) {
+                                                    let _ = stream.write_all(&rlen_buf);
+                                                    let _ = stream.write_all(&resp);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                        }
+                    }
+                    log("DNS TCP thread berhenti".into());
+                }));
+            }
+            Err(e) => log(format!(
+                "DNS TCP listener GAGAL bind 53 kode {}: {e}; UDP DNS tetap jalan",
+                e.raw_os_error().unwrap_or(0))),
+        }
+        let mut runtime = Self {
+            dhcp_server,
+            paused_macs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            nat: Arc::new(std::sync::Mutex::new(Nat::default())),
+            counters: Arc::new(std::sync::Mutex::new(NatCounters::default())),
+            stop,
+            nat_stop: Arc::new(AtomicBool::new(false)),
+            threads,
+            nat_threads: Vec::new(),
+            divert: Vec::new(),
+            div,
+            hotspot_idx,
+            upstream_idx,
+            upstream_ip,
+            gateway,
+            dns_candidates,
+            log,
+            dhcp_addr,
+            dns_addr,
+            _wsa: wsa,
+        };
+        if let Err(e) = runtime.spawn_nat() {
+            runtime.stop();
+            return Err(e);
+        }
+        Ok(runtime)
+    }
+    pub fn upstream_ip(&self) -> Ipv4Addr {
+        self.upstream_ip
+    }
+
+    /// Semua thread runtime (DHCP, DNS, NAT fwd+net) masih
+    /// hidup. Thread yang mati (panic WinDivertRecv gagal, dsb.)
+    /// membuat runtime setengah jadi: radio tetap Started tapi
+    /// klien stuck IP/no internet. Pemanggil (snapshot/pemulihan)
+    /// memperlakukannya seperti orphan, bukan mengira sehat.
+    pub fn alive(&self) -> bool {
+        !self.threads.is_empty()
+            && !self.nat_threads.is_empty()
+            && self.threads.iter().all(|t| !t.is_finished())
+            && self.nat_threads.iter().all(|t| !t.is_finished())
+    }
+
+    /// Buka dua handle WinDivert + thread NAT untuk upstream_ip
+    /// saat ini. Dua handle: FORWARD (layer 1) menangkap unicast
+    /// klien passing-through untuk SNAT; NETWORK (layer 0)
+    /// menangkap balasan dst IP publik lokal untuk DNAT. Satu
+    /// handle NETWORK saja tidak pernah melihat paket klien ke
+    /// internet (lapangan 23:34 snat=0). Reinject SILANG handle
+    /// (audit Neon): SNAT via NETWORK outbound, DNAT via
+    /// FORWARD IfIdx hotspot.
+    fn spawn_nat(&mut self) -> Result<(), WinError> {
+        self.nat_stop = Arc::new(AtomicBool::new(false));
         let mut handles: Vec<Handle> = Vec::new();
         for (layer, filter_str) in [
-            (1i32, nat_filter_forward(gateway)),
-            (0i32, nat_filter_network(upstream_idx, upstream_ip)),
+            (1i32, nat_filter_forward(self.gateway)),
+            (0i32, nat_filter_network(self.upstream_idx, self.upstream_ip)),
         ] {
-            log(format!("NAT filter WinDivert layer={layer}: {filter_str}"));
+            (self.log)(format!("NAT filter WinDivert layer={layer}: {filter_str}"));
             let filter = CString::new(filter_str).unwrap();
-            let handle = unsafe { (div.open)(filter.as_ptr(), layer, 0, 0) };
+            let handle = unsafe { (self.div.open)(filter.as_ptr(), layer, 0, 0) };
             if handle == -1 {
                 let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
-                for h in handles { unsafe { (div.close)(h); } }
-                stop.store(true, Ordering::Relaxed);
-                for t in threads { let _ = t.join(); }
+                for h in handles { unsafe { (self.div.close)(h); } }
                 let sebab = match code {
                     87 => "string filter NAT tidak sah (bug aplikasi, bukan file driver)",
                     2 => "WinDivert64.sys tidak ditemukan di samping exe",
@@ -191,53 +421,76 @@ impl RouterRuntime {
             handles.push(handle);
         }
         let (fwd_handle, net_handle) = (handles[0], handles[1]);
-        { let stop = stop.clone(); let dns_net = net.clone();
-          threads.push(std::thread::spawn(move || {
-            let _ = dns.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-            let mut buf = [0u8; 2048];
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok((n, peer)) = dns.recv_from(&mut buf) {
-                    // Hanya layani subnet hotspot.
-                    let gw = dns_net.gateway_ip().unwrap_or(GATEWAY);
-                    let from_hotspot = matches!(peer.ip(), std::net::IpAddr::V4(v) if v.octets()[..3] == gw.octets()[..3]);
-                    if !from_hotspot { continue; }
-                    let shared_dns: Ipv4Addr = dns_net.dns.parse().unwrap_or(gw);
-                    // DNS dibagikan = gateway berarti forwarder
-                    // lokal ini; upstream-nya publik supaya tidak loop.
-                    let upstream_dns = if shared_dns == gw { Ipv4Addr::new(1,1,1,1) } else { shared_dns };
-                    if let Some((up, q)) = dns_upstream(&buf[..n], upstream_dns) {
-                        if let Ok(out) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-                            let _ = out.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-                            if out.send_to(&q, (up, 53)).is_ok() {
-                                let mut rb = [0u8; 2048];
-                                if let Ok((m, _)) = out.recv_from(&mut rb) {
-                                    let _ = dns.send_to(&rb[..m], peer);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        })); }
-        let nat = Arc::new(std::sync::Mutex::new(Nat::default()));
-        let counters = Arc::new(std::sync::Mutex::new(NatCounters::default()));
-        // Reinject SILANG handle (audit): SNAT yang
-        // tertangkap FORWARD dikirim keluar lewat handle NETWORK
-        // outbound; DNAT yang tertangkap NETWORK dikirim lewat
-        // handle FORWARD IfIdx hotspot. NoMap tetap handle asal.
         for (branch, handle, cross_handle) in [
             ("fwd", fwd_handle, net_handle),
             ("net", net_handle, fwd_handle),
         ] {
-            let stop = stop.clone(); let log = log.clone();
-            let nat = nat.clone(); let counters = counters.clone();
-            threads.push(std::thread::spawn(move || {
+            let stop = self.nat_stop.clone();
+            let log = self.log.clone();
+            let nat = self.nat.clone();
+            let counters = self.counters.clone();
+            let (hotspot_idx, upstream_idx, upstream_ip, gateway, div) =
+                (self.hotspot_idx, self.upstream_idx, self.upstream_ip, self.gateway, self.div);
+            self.nat_threads.push(std::thread::spawn(move || {
                 nat_loop(branch, stop, hotspot_idx, upstream_idx, upstream_ip, gateway, div, handle, cross_handle, nat, counters, log)
             }));
         }
-        let divert = vec![(div, fwd_handle), (div, net_handle)];
-        Ok(Self { dhcp_server, paused_macs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())), nat, stop, threads, divert, dhcp_addr, dns_addr, _wsa: wsa })
+        self.divert = vec![(self.div, fwd_handle), (self.div, net_handle)];
+        Ok(())
     }
+
+    fn stop_nat(&mut self) {
+        self.nat_stop.store(true, Ordering::Relaxed);
+        for (div, handle) in &self.divert {
+            unsafe { (div.shutdown)(*handle, 3); }
+        }
+        for t in self.nat_threads.drain(..) { let _ = t.join(); }
+        for (div, handle) in self.divert.drain(..) {
+            unsafe { (div.close)(handle); }
+        }
+    }
+
+    /// IP upstream berubah (DHCP renew/reconnect watchdog):
+    /// restart cabang NAT dengan filter + SNAT IP baru, mapping
+    /// lama dibuang. DHCP/DNS/radio/klien tidak disentuh.
+    /// Mengembalikan true bila benar-benar diganti.
+    pub fn set_upstream_ip(&mut self, ip: Ipv4Addr) -> Result<bool, WinError> {
+        if ip.is_unspecified() {
+            return Ok(false);
+        }
+        if ip == self.upstream_ip {
+            // Spawn NAT sebelumnya bisa gagal (divert kosong):
+            // coba lagi, jangan anggap sudah beres.
+            if self.divert.is_empty() {
+                self.spawn_nat()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        (self.log)(format!(
+            "NAT upstream IP berubah {} -> {ip}: restart cabang NAT",
+            self.upstream_ip
+        ));
+        self.stop_nat();
+        self.upstream_ip = ip;
+        self.nat.lock().unwrap_or_else(|e| e.into_inner()).clear_mappings();
+        self.spawn_nat()?;
+        Ok(true)
+    }
+
+    /// DNS upstream berubah (DHCP renew/reconnect): perbarui
+    /// kandidat forwarder tanpa restart runtime. DNS eksplisit
+    /// Pengaturan tetap dihormati dns_candidates().
+    pub fn set_upstream_dns(&self, shared_dns: Ipv4Addr, upstream_dns: &[Ipv4Addr]) {
+        let next = dns_candidates(shared_dns, self.gateway, upstream_dns);
+        let mut cur = self.dns_candidates.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *cur != next {
+            (self.log)(format!("DNS forwarder kandidat diperbarui: {next:?}"));
+            *cur = next;
+        }
+    }
+
     /// Statistik per klien: (MAC, IP, hostname, upload, download).
     pub fn client_stats(&self) -> Vec<([u8;6], Ipv4Addr, Option<String>, u64, u64)> {
         // Lease baru milik MAC ter-pause ikut didrop NAT.
@@ -290,17 +543,12 @@ impl RouterRuntime {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for (div, handle) in &self.divert {
-            unsafe { (div.shutdown)(*handle, 3); }
-        }
+        self.stop_nat();
         for t in self.threads.drain(..) { let _ = t.join(); }
-        for (div, handle) in self.divert.drain(..) {
-            unsafe { (div.close)(handle); }
-        }
     }
 }
 impl Drop for RouterRuntime {
-    fn drop(&mut self) { if !self.threads.is_empty() { self.stop(); } }
+    fn drop(&mut self) { if !self.threads.is_empty() || !self.nat_threads.is_empty() { self.stop(); } }
 }
 
 /// Bind UDP wildcard dengan SO_REUSEADDR supaya coexist dengan
@@ -326,9 +574,40 @@ fn bind_udp(port: u16) -> std::io::Result<UdpSocket> {
         Ok(UdpSocket::from_raw_socket(s.0 as _))
     }
 }
+/// Listener TCP wildcard SO_REUSEADDR (coexist socket spesifik
+/// SharedAccess 192.168.137.1:53 seperti bind_udp).
+fn bind_tcp_listener(port: u16) -> std::io::Result<std::net::TcpListener> {
+    use std::os::windows::io::FromRawSocket;
+    use windows::Win32::Networking::WinSock::*;
+    unsafe {
+        let s = socket(AF_INET.0 as i32, SOCK_STREAM, IPPROTO_TCP.0 as i32)
+            .map_err(|_| std::io::Error::from_raw_os_error(WSAGetLastError().0))?;
+        let one: i32 = 1;
+        let _ = setsockopt(s, SOL_SOCKET, SO_REUSEADDR, Some(&one.to_ne_bytes()));
+        let mut addr = SOCKADDR_IN::default();
+        addr.sin_family = AF_INET;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.S_un.S_addr = 0;
+        let r = bind(s, &addr as *const SOCKADDR_IN as *const SOCKADDR,
+            std::mem::size_of::<SOCKADDR_IN>() as i32);
+        if r != 0 {
+            let e = WSAGetLastError().0;
+            let _ = closesocket(s);
+            return Err(std::io::Error::from_raw_os_error(e));
+        }
+        if listen(s, 16) != 0 {
+            let e = WSAGetLastError().0;
+            let _ = closesocket(s);
+            return Err(std::io::Error::from_raw_os_error(e));
+        }
+        Ok(std::net::TcpListener::from_raw_socket(s.0 as _))
+    }
+}
+
 fn set_static_ip(name: &str, gateway: Ipv4Addr) -> Result<(), WinError> {
     let gw = gateway.to_string();
-    let out = std::process::Command::new("netsh").args(["interface","ip","set","address",(&format!("name={name}")).as_str(),"static",gw.as_str(),"255.255.255.0"]).output()
+    let name_arg = format!("name={name}");
+    let out = super::run_quiet("netsh", ["interface", "ip", "set", "address", name_arg.as_str(), "static", gw.as_str(), "255.255.255.0"])
         .map_err(|e| WinError::new("IP statis router", 0, e.to_string()))?;
     if out.status.success() { Ok(()) } else {
         Err(WinError::new("IP statis router", out.status.code().unwrap_or(0) as u32,
@@ -336,10 +615,11 @@ fn set_static_ip(name: &str, gateway: Ipv4Addr) -> Result<(), WinError> {
     }
 }
 fn enable_ipv4_forwarding(name: &str) -> Result<(), WinError> {
-    let out = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "set", "interface", name, "forwarding=enabled"])
-        .output()
-        .map_err(|e| WinError::new("IPv4 forwarding router", 0, e.to_string()))?;
+    let out = super::run_quiet(
+        "netsh",
+        ["interface", "ipv4", "set", "interface", name, "forwarding=enabled"],
+    )
+    .map_err(|e| WinError::new("IPv4 forwarding router", 0, e.to_string()))?;
     if out.status.success() { Ok(()) } else {
         Err(WinError::new("IPv4 forwarding router", out.status.code().unwrap_or(0) as u32,
             format!("{name}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
@@ -401,7 +681,7 @@ fn nat_loop(
             break;
         }
         branch_recv += 1;
-        { let mut c = counters.lock().unwrap();
+        { let mut c = counters.lock().unwrap_or_else(|e| e.into_inner());
           c.recv += 1;
           if branch == "fwd" { c.fwd_recv += 1; } else { c.net_recv += 1; } }
         let inbound = !addr_outbound(&addr);
@@ -435,27 +715,27 @@ fn nat_loop(
             }
             match class {
                 NatClass::Snat => {
-                    if nat.lock().unwrap().outbound(p, public) {
-                        counters.lock().unwrap().snat += 1;
+                    if nat.lock().unwrap_or_else(|e| e.into_inner()).outbound(p, public) {
+                        counters.lock().unwrap_or_else(|e| e.into_inner()).snat += 1;
                         // SNAT via handle NETWORK outbound upstream.
                         addr_redirect_cross(&mut addr, 0, upstream_idx);
                         cross = true;
-                    } else { counters.lock().unwrap().drop += 1; drop_pkt = true; }
+                    } else { counters.lock().unwrap_or_else(|e| e.into_inner()).drop += 1; drop_pkt = true; }
                 }
                 NatClass::DnatCandidate => {
-                    if nat.lock().unwrap().inbound(p) {
-                        counters.lock().unwrap().dnat += 1;
+                    if nat.lock().unwrap_or_else(|e| e.into_inner()).inbound(p) {
+                        counters.lock().unwrap_or_else(|e| e.into_inner()).dnat += 1;
                         // DNAT via handle FORWARD IfIdx hotspot.
                         addr_redirect_cross(&mut addr, 1, hotspot_idx);
                         cross = true;
                     } else {
                         // Bukan balasan mapping kita (trafik host
                         // sendiri): reinject persis seperti datang.
-                        counters.lock().unwrap().no_map += 1;
+                        counters.lock().unwrap_or_else(|e| e.into_inner()).no_map += 1;
                     }
                 }
-                NatClass::NoMap => { counters.lock().unwrap().no_map += 1; }
-                NatClass::Drop => { counters.lock().unwrap().drop += 1; drop_pkt = true; }
+                NatClass::NoMap => { counters.lock().unwrap_or_else(|e| e.into_inner()).no_map += 1; }
+                NatClass::Drop => { counters.lock().unwrap_or_else(|e| e.into_inner()).drop += 1; drop_pkt = true; }
             }
         }
         if !drop_pkt {
@@ -463,10 +743,10 @@ fn nat_loop(
             let send_h = if cross { cross_h } else { h };
             let ok = unsafe { (div.send)(send_h, buf.as_ptr(), len, &mut sent, addr.as_ptr()) };
             if ok != 0 && sent == len {
-                counters.lock().unwrap().send_ok += 1;
+                counters.lock().unwrap_or_else(|e| e.into_inner()).send_ok += 1;
             } else {
                 let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
-                let fails = { let mut c = counters.lock().unwrap(); c.send_fail += 1; c.send_fail };
+                let fails = { let mut c = counters.lock().unwrap_or_else(|e| e.into_inner()); c.send_fail += 1; c.send_fail };
                 // Log sebab gagal kirim (dibatasi supaya tidak
                 // membanjiri log saat semua paket gagal).
                 if fails <= 20 || fails % 100 == 0 {
@@ -475,11 +755,11 @@ fn nat_loop(
             }
         }
         if last_log.elapsed() >= std::time::Duration::from_secs(5) {
-            log(counters.lock().unwrap().summary());
+            log(counters.lock().unwrap_or_else(|e| e.into_inner()).summary());
             last_log = std::time::Instant::now();
         }
     }
-    log(format!("NAT loop {branch} berhenti. {}", counters.lock().unwrap().summary()));
+    log(format!("NAT loop {branch} berhenti. {}", counters.lock().unwrap_or_else(|e| e.into_inner()).summary()));
 }
 
 enum Recv { Packet(usize), Drop(String), Timeout }
