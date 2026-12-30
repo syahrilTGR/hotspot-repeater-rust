@@ -1,0 +1,310 @@
+<div align="center">
+
+<img src="assets/icon.png" alt="Hotspot Repeater Rust icon" width="128" height="128">
+
+# Hotspot Repeater Rust
+
+**Turn a Windows laptop into a WiFi repeater with its own router.**
+Share one upstream WiFi connection (for example a monthly voucher login)
+as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
+[![Release](https://img.shields.io/badge/release-v0.1.0-green.svg)](CHANGELOG.md)
+
+**English** · [Bahasa Indonesia](README.id.md)
+
+<img src="docs/screenshot-placeholder.svg" alt="Screenshot coming soon" width="720">
+
+*Screenshot coming soon.*
+
+</div>
+
+---
+
+## Why
+
+Some internet access arrives as a single WiFi voucher login on one laptop.
+Hotspot Repeater Rust rebroadcasts that connection as your own SSID so the
+whole household can use it, and it survives reboots: autostart brings the
+hotspot back after login without anyone touching a terminal.
+
+It is a single native Win32 desktop app written in Rust. No Electron, no
+OpenGL — the GUI uses real Windows controls and GDI, so it runs fine on
+old hardware with old GPU drivers.
+
+## Features
+
+- **Router NAT mode (default)** — the app is the router: static gateway IP
+  (default `192.168.50.1/24`), its own DHCP server, a DNS forwarder, and
+  user-space IPv4 NAT via [WinDivert](https://reqrypt.org/windivert.html).
+- **ICS fallback mode** — classic Windows Internet Connection Sharing,
+  selectable manually if Router mode does not suit your machine.
+- **Client table** — device name (from DHCP hostname), IP, upload and
+  download bytes, and status, in aligned columns.
+- **Per-client controls** — blacklist a MAC (no lease, no NAT) or
+  pause/resume its internet while it stays connected to WiFi.
+- **WiFi QR code** — guests join by scanning, no password typing.
+- **Autostart** — Task Scheduler task at logon with highest privileges;
+  optionally start the hotspot automatically right after autostart.
+- **Tray app** — closing the window minimizes to tray; the hotspot keeps
+  running. New-client balloon notifications (can be muted).
+- **Settings page** — SSID, password, upstream adapter, language
+  (English / Bahasa Indonesia, applied without restart), gateway, DHCP
+  pool, lease time, and the DNS handed to clients.
+- **Anti-sleep + WLAN power saving off** while the hotspot is active
+  (both optional).
+- **CLI** for diagnosis and automation: `start`, `stop`, `status`,
+  `clients`, `autostart on|off|status`.
+- **Clear errors and logs** — every stage reports what failed with the
+  Windows error code; log rotates at 1 MB.
+
+## Requirements
+
+- Windows 10 or 11, 64-bit.
+- A WiFi adapter and driver that still support the legacy Windows
+  **Hosted Network** (`netsh wlan show drivers` →
+  "Hosted network supported: Yes"). This is *not* Mobile Hotspot /
+  Wi-Fi Direct. Many newer drivers dropped Hosted Network support.
+- **Administrator rights** to start/stop the hotspot and to install or
+  remove autostart. The GUI opens without admin and shows a banner with
+  a "Restart as Administrator" button.
+- For Router mode: `WinDivert.dll` and `WinDivert64.sys` **next to the
+  exe** (included in release packages). Without them, Router mode fails
+  with a clear error; ICS mode does not need them.
+- An upstream WiFi connection that already has internet on the laptop
+  itself, including any voucher/captive-portal login. The app shares
+  that connection; it does not log in to portals for you.
+
+## Installation
+
+1. Download the release package and extract it to a permanent folder,
+   for example `C:\HotspotRepeater\`. Keep `hotspot-repeater.exe`,
+   `WinDivert.dll`, and `WinDivert64.sys` together in that folder.
+   Do not move the exe after enabling autostart — Task Scheduler points
+   at that exact path. If you must move it, toggle autostart off and on
+   again from the new location.
+2. Right-click `hotspot-repeater.exe` → **Run as administrator** → Yes
+   on the UAC prompt.
+3. Open **Settings**: set **SSID** (1–32 bytes) and **Password**
+   (8–63 characters; empty by default, so this step is required), pick
+   the **Upstream** adapter (or leave automatic Wi-Fi), then **Save**.
+4. Click **Start**. Join the new SSID from a phone; it should receive a
+   `192.168.50.x` address with gateway `192.168.50.1` and working
+   internet.
+5. For hands-free operation, enable both **"Autostart at logon (Task
+   Scheduler, highest privileges)"** and **"Start hotspot automatically
+   when the app autostarts"**. Both are needed: the first launches the
+   app after login, the second starts the hotspot without a click or
+   UAC prompt.
+
+## Usage
+
+- **Start / Stop** on the main page. Start also saves the current
+  settings.
+- **Settings** opens the separate settings page (SSID, password,
+  upstream, language, gateway/DHCP/DNS, autostart, anti-sleep, WLAN
+  power saving, new-client notifications). Network settings apply on
+  the next Start.
+- **QR WiFi** shows a QR code for the current SSID/password.
+- **Client table**: select a row, then **Blacklist selected client** or
+  **Pause selected client**. Both apply immediately, no restart.
+  Blacklist refuses the lease and drops NAT for that MAC; pause keeps
+  the WiFi connection and lease but drops its internet traffic.
+- **Tray**: close (X) minimizes to tray and the hotspot keeps running.
+  Right-click the tray icon for Open / Start / Stop / Exit;
+  double-click opens the window. **Exit** stops the hotspot and
+  restores previous sharing settings before closing.
+- If the upstream drops while the hotspot runs, the hotspot stays up
+  and sharing is retried periodically; clients recover on their own
+  when the upstream returns.
+
+### CLI
+
+Without arguments the app opens the GUI. The CLI is for diagnosis and
+automation; run it from an **elevated** Command Prompt/PowerShell:
+
+```text
+hotspot-repeater                 GUI + tray
+hotspot-repeater --autostart     GUI to tray, start hotspot if configured
+hotspot-repeater start --ssid <SSID> --key <passphrase> [--upstream <adapter name>]
+hotspot-repeater stop
+hotspot-repeater status
+hotspot-repeater clients
+hotspot-repeater autostart on|off|status
+hotspot-repeater --help
+```
+
+Note: CLI `start` writes its SSID/password/upstream into `config.json`
+(autostart toggles are preserved), so the next autostart uses those
+values. Re-save from the GUI if you want the GUI values back.
+
+### Configuration, state, and log files
+
+All in `%APPDATA%\HotspotRepeater\` (exact paths are also shown at the
+bottom of the GUI):
+
+| File | Contents |
+|---|---|
+| `config.json` | SSID, password, upstream, language, mode, network settings, blacklist/pause lists, toggles. **Password is stored in plaintext** — see Security. |
+| `state.json` | Previous ICS sharing indexes to restore on Stop; survives restart/reboot. Do not edit or delete it while the hotspot runs. |
+| `hotspot.log` | Timestamped log of every start/stop/autostart/retry stage plus error stage/code. Rotates at 1 MB to `hotspot.log.old`. First file to check when something fails. |
+
+## How it works
+
+```text
+                 upstream WiFi (voucher login on this laptop)
+                              │
+                        ┌─────┴──────┐
+                        │   laptop   │  Hotspot Repeater Rust
+                        │  Router NAT│  DHCP · DNS forwarder · NAT
+                        └─────┬──────┘
+                              │  Hosted Network SSID (your hotspot)
+                    ┌─────────┼─────────┐
+                  phone     laptop     TV …
+                  192.168.50.100–200, gateway 192.168.50.1
+```
+
+- **Radio**: legacy Windows Hosted Network (`WlanHostedNetwork*` APIs)
+  with a persistent SSID/passphrase. The app does not write WLAN
+  security settings, so auth/cipher are Windows defaults (WPA2-PSK AES)
+  and the channel follows Windows/upstream.
+- **Router mode**: the hotspot adapter gets a static gateway IP
+  (default `192.168.50.1/24`, configurable). A built-in DHCP server
+  (UDP 67) leases from the configured pool (default
+  `192.168.50.100`–`192.168.50.200`, 24 h lease). A DNS forwarder
+  (UDP 53) answers clients when the advertised DNS is the gateway.
+  IPv4 NAT runs in user space: WinDivert captures client packets,
+  the app rewrites source/destination (SNAT/DNAT, ports 30000–44999)
+  with correct checksums, and reinjects them. Per-client byte counters
+  come from this NAT path.
+- **ICS mode**: Windows Internet Connection Sharing via COM
+  (`INetSharingManager`), gateway `192.168.137.1`, with rollback and
+  restore of the previous sharing configuration on Stop.
+- **Autostart**: a Task Scheduler task (`HotspotRepeater`, ONLOGON,
+  highest privileges) running `"<exe>" --autostart`.
+
+## Limitations (honest list)
+
+- **Hosted Network only.** If your driver dropped Hosted Network
+  support, this app cannot create a hotspot. Channel, auth, and cipher
+  are Windows defaults; the app cannot force a channel. Some clients
+  (for example certain Mac WiFi stacks) may fail to join some SoftAPs
+  regardless of settings.
+- **One radio does both jobs.** Upstream and hotspot share the same
+  2.4 GHz adapter, so client speed shares airtime with the upstream.
+  That is inherent to single-adapter repeating.
+- **IPv4 only.** No IPv6, no UPnP/port forwarding (pointless behind a
+  voucher/ISP NAT anyway), no bandwidth limiting, no captive portal,
+  no URL logging, no file sharing — by design.
+- **NAT is user-space.** Every client packet passes through the app via
+  WinDivert; on very old CPUs this costs some throughput and CPU.
+  Fragmented traffic and ICMP errors are handled conservatively.
+- **Upstream IP changes** (DHCP renew/reconnect) can stale the NAT
+  mapping until the hotspot is restarted.
+- **Antivirus** may flag the WinDivert driver or the unsigned exe.
+  WinDivert is a signed, widely used open-source driver; the exe is
+  not code-signed.
+- Tested primarily on one old laptop (Windows 10 LTSC, Intel Centrino
+  Wireless-N 1000). Other adapters/drivers may behave differently.
+
+## Security
+
+- **The hotspot password is stored in plaintext** in
+  `%APPDATA%\HotspotRepeater\config.json`. This is a deliberate
+  trade-off for a family laptop that must autostart unattended, but it
+  means anyone who can read that file (or your user profile) knows the
+  WiFi password. Do not share `config.json`, and do not reuse an
+  important password as the hotspot password.
+- The QR code encodes the same password; anyone who scans it can join.
+- The app runs elevated and loads a kernel driver (WinDivert) in Router
+  mode. Only run release packages you trust, and keep the folder
+  writable only by administrators if other users share the machine.
+- Blacklist/pause identify clients by MAC address, which can be
+  spoofed; treat them as household controls, not security boundaries.
+
+## Uninstall
+
+1. Stop the hotspot (Stop button, or Exit from the tray) so previous
+   sharing settings are restored.
+2. Uncheck autostart in the GUI (as administrator), or run
+   `hotspot-repeater.exe autostart off` from an elevated prompt, or
+   `schtasks /Delete /TN HotspotRepeater /F`.
+3. Delete the folder with the exe and WinDivert files. Optionally
+   delete `%APPDATA%\HotspotRepeater\` (config/state/log).
+
+## Build from source
+
+Requirements: Rust stable and a Windows GNU toolchain
+(`x86_64-pc-windows-gnu` target + mingw-w64, including `windres` for
+the icon/manifest resource).
+
+```bash
+# Pure-logic tests on the host
+cargo test
+
+# Windows x86_64 release build
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+# -> target/x86_64-pc-windows-gnu/release/hotspot-repeater.exe
+```
+
+Place `WinDivert.dll` and `WinDivert64.sys` (x64, from the official
+WinDivert release) next to the exe to use Router mode.
+
+## FAQ
+
+**Clients connect but get no IP address ("obtaining IP" forever).**
+Router mode's DHCP server could not bind or another DHCP server is
+fighting it. Check `hotspot.log`; make sure no other hotspot/sharing
+app is running, then Stop and Start again.
+
+**Clients get an IP but no internet.**
+Check that the laptop itself has internet on the upstream WiFi
+(voucher login included), that `WinDivert.dll`/`WinDivert64.sys` sit
+next to the exe, and that the app runs as administrator. The log's NAT
+counters show whether packets are being translated.
+
+**Start fails with a WinDivert error.**
+Code 2 usually means `WinDivert64.sys` is missing next to the exe,
+code 5 means not running as administrator, code 577 means the driver
+signature was rejected. The error message names the likely cause.
+
+**The SSID does not appear / a device cannot join.**
+Hosted Network channel follows Windows/upstream and cannot be forced.
+If the upstream is on channel 12/13, some clients cannot see the SSID.
+Also confirm the adapter supports Hosted Network at all.
+
+**Why is the gateway `192.168.50.1`, not `192.168.137.1`?**
+`192.168.137.1` is Windows ICS. Router mode uses its own subnet
+(default `192.168.50.1/24`, configurable in Settings) so DHCP, DNS,
+and NAT are fully under the app's control.
+
+**Does it work after reboot without logging in?**
+Autostart runs at logon, so a user must log in (auto-logon works).
+The hotspot then starts by itself if both autostart options are on.
+
+**Is my traffic logged?**
+No URL/domain logging. The log file records app stages, DHCP leases,
+and NAT counters for diagnosis, and stays on your machine.
+
+## Inspiration and affiliation
+
+This project was inspired by MyPublicWiFi, but it is an independent
+clean-room implementation: written from scratch in Rust based on public
+Windows and WinDivert documentation, with no reverse-engineering
+material, no code, and no binaries from MyPublicWiFi. This project is
+not affiliated with, and not endorsed by, MyPublicWiFi or its makers.
+MyPublicWiFi is a trademark of its respective owner.
+
+## License
+
+Hotspot Repeater Rust is licensed under the [MIT License](LICENSE).
+
+Router mode uses [WinDivert](https://reqrypt.org/windivert.html),
+dual-licensed under LGPLv3 or GPLv2; this project uses it under the
+**LGPLv3**. WinDivert binaries in release packages remain under their
+own license — see [licenses/WinDivert-LICENSE.txt](licenses/WinDivert-LICENSE.txt).
+WinDivert is loaded dynamically (`WinDivert.dll` next to the exe) and
+can be replaced with your own build.

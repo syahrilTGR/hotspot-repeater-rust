@@ -1,0 +1,56 @@
+[package]
+name = "hotspot-repeater"
+version = "0.1.0"
+edition = "2021"
+description = "Hotspot Repeater Rust: Windows hosted-network hotspot with Router NAT (DHCP, DNS forwarder, WinDivert NAT), tray GUI, and autostart"
+license = "MIT"
+authors = ["Muhammad Syahril Eka Pratama"]
+repository = "https://github.com/syahrilTGR/hotspot-repeater"
+readme = "README.md"
+keywords = ["windows", "hotspot", "wifi", "nat", "dhcp"]
+categories = ["network-programming", "gui"]
+
+[dependencies]
+# GUI native Win32 (kontrol asli + GDI) lewat crate `windows` di
+# bawah: tanpa OpenGL, yang atlas font-nya rusak di Intel HD gen1
+# laptop uji. Tidak ada dependensi GUI lain.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# QR WiFi murni Rust; GUI menggambar matriksnya lewat GDI.
+qrcode = { version = "0.15", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_Security",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_System_IO",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    # Nama modul menyesatkan: crate `windows` menaruh API ICS
+    # (INetSharingManager, netcon.h) di modul WindowsFirewall.
+    # Hanya tipe ICS yang diimpor; API aturan firewall (INetFw*)
+    # tidak dipakai sama sekali (batasan global: tanpa firewall).
+    "Win32_NetworkManagement_WindowsFirewall",
+] }
+
+[profile.release]
+opt-level = 2
