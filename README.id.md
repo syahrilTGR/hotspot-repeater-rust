@@ -16,9 +16,9 @@ dan autostart.
 
 [English](README.md) · **Bahasa Indonesia**
 
-<img src="docs/screenshot-placeholder.svg" alt="Screenshot menyusul" width="720">
+<img src="docs/screenshot.png" alt="Jendela utama Hotspot Repeater Rust" width="560">
 
-*Screenshot menyusul.*
+*Jendela utama dengan tiga klien terhubung (SSID dan nama perangkat disamarkan).*
 
 </div>
 

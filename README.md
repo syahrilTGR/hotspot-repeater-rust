@@ -15,9 +15,9 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 
 **English** · [Bahasa Indonesia](README.id.md)
 
-<img src="docs/screenshot-placeholder.svg" alt="Screenshot coming soon" width="720">
+<img src="docs/screenshot.png" alt="Hotspot Repeater Rust main window" width="560">
 
-*Screenshot coming soon.*
+*Main window with three connected clients (SSID and device names anonymized).*
 
 </div>
 

@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600">
-  <rect width="960" height="600" rx="24" fill="#141414"/>
-  <rect x="40" y="40" width="880" height="520" rx="16" fill="#1f1f1f" stroke="#f5a623" stroke-width="3"/>
-  <text x="480" y="280" font-family="Segoe UI, Arial, sans-serif" font-size="40" font-weight="bold" fill="#ffffff" text-anchor="middle">Hotspot Repeater Rust</text>
-  <text x="480" y="330" font-family="Segoe UI, Arial, sans-serif" font-size="24" fill="#cccccc" text-anchor="middle">Screenshot menyusul</text>
-</svg>
