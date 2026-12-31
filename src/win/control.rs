@@ -20,7 +20,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX,
 };
@@ -142,7 +142,12 @@ pub fn spawn_control_server(
                     )),
                 };
                 let _ = write_all(handle, response.encode().as_bytes());
+                // Tunggu client membaca habis sebelum disconnect:
+                // DisconnectNamedPipe membuang data yang masih di
+                // buffer pipe, snapshot >4096 byte (counter queue
+                // tree) terpotong di GUI tanpa flush ini.
                 unsafe {
+                    let _ = FlushFileBuffers(handle);
                     let _ = DisconnectNamedPipe(handle);
                     let _ = CloseHandle(handle);
                 }
@@ -218,8 +223,8 @@ fn create_pipe_instance(first: bool) -> Result<HANDLE, WinError> {
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             1,
-            8192,
-            8192,
+            65536,
+            65536,
             0,
             Some(&attrs),
         )

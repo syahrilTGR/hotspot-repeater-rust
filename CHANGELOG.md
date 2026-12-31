@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.2] - 2026-12-31
+
+### Fixed
+
+- GUI snapshot over the control pipe was truncated once it grew
+  past 4096 bytes (queue tree counters): the pipe server now
+  flushes before disconnecting, and pipe buffers are 64 KiB.
+
 ## [0.7.1] - 2026-12-31
 
 ### Added
