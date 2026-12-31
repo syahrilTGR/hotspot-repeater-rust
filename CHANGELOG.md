@@ -4,6 +4,16 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.2.2] - 2026-12-31
+
+### Ditambahkan
+
+- Sisa waktu voucher di baris status utama GUI: parser portal
+  membaca `SisaWaktu` / session-time-left dari halaman status
+  MikroTik (bukan uptime `Connected`), format hari/jam/menit
+  ID/EN, dihitung mundur lokal antar cek portal 60 detik.
+  Status CLI ikut menampilkan `sisa_voucher`.
+
 ## [0.2.1] - 2026-12-31
 
 ### Ditambahkan

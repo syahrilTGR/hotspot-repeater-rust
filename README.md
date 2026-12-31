@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.2.1-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.2.2-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -88,7 +88,10 @@ old hardware with old GPU drivers.
   tray, and — with the separate **Auto login** toggle on — logged back
   in automatically (username = password = voucher code, CHAP MD5 when
   the portal sends a challenge, verified against the status page,
-  retry with backoff). The voucher code is stored DPAPI-encrypted
+  retry with backoff). The main status line also shows the voucher
+  time remaining read from the status page (`SisaWaktu` /
+  session-time-left), counting down between checks. The voucher code
+  is stored DPAPI-encrypted
   (machine scope), never plaintext, and only ever logged masked.
 - **Upstream watchdog** — probes the gateway/DNS every 30 s, declares
   an outage after ~90 s, reconnects the same saved WiFi profile (never

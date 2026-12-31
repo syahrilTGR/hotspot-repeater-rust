@@ -102,6 +102,7 @@ pub struct Strings {
     pub portal_status_active: &'static str,
     pub portal_status_logged_out: &'static str,
     pub portal_status_unknown: &'static str,
+    pub portal_remaining: &'static str,
     pub tray_open: &'static str,
     pub tray_quit: &'static str,
 }
@@ -203,6 +204,7 @@ pub fn strings(lang: Language) -> Strings {
             portal_status_active: "Portal voucher: sesi aktif.",
             portal_status_logged_out: "Portal voucher: sesi logout.",
             portal_status_unknown: "Portal voucher: status belum terbaca.",
+            portal_remaining: "sisa voucher",
             tray_open: "Buka",
             tray_quit: "Keluar",
         },
@@ -301,6 +303,7 @@ pub fn strings(lang: Language) -> Strings {
             portal_status_active: "Voucher portal: session active.",
             portal_status_logged_out: "Voucher portal: session logged out.",
             portal_status_unknown: "Voucher portal: status not read yet.",
+            portal_remaining: "voucher remaining",
             tray_open: "Open",
             tray_quit: "Quit",
         },

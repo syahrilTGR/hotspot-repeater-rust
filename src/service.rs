@@ -26,7 +26,8 @@ use crate::core::watchdog::{
 use crate::core::hotspot::{start_hotspot, start_hotspot_router, stop_hotspot, IcsSharing, WinError, WlanHostedNetwork};
 use crate::core::portal::{
     login_backoff_secs, login_body, mask_code, parse_chap, parse_http_response,
-    parse_portal_url, parse_status, resolve_redirect, HttpResponse, PortalStatus,
+    format_remaining, parse_portal_url, parse_status, resolve_redirect, HttpResponse,
+    PortalStatus,
     PortalUrl, PORTAL_CHECK_SECS,
 };
 use crate::core::control::{classify_health, Health};
@@ -113,6 +114,10 @@ pub struct Snapshot {
     /// Sesi portal terakhir terbaca: Some(true) aktif,
     /// Some(false) logout, None belum terbaca/monitor mati.
     pub portal_logged_in: Option<bool>,
+    /// Sisa waktu voucher terakhir terbaca dari halaman
+    /// status, sudah dikurangi waktu sejak cek terakhir
+    /// (hitung mundur lokal antar cek 60 detik).
+    pub portal_remaining_secs: Option<u64>,
 }
 
 /// Batas antrean notifikasi tray yang menunggu GUI. Service
@@ -252,6 +257,8 @@ struct PortalMonitor {
     status_url: String,
     login_url: String,
     state: Option<PortalState>,
+    remaining_secs: Option<u64>,
+    remaining_at: Option<std::time::Instant>,
     last_check: Option<std::time::Instant>,
     failed_attempts: u32,
     next_login_at: Option<std::time::Instant>,
@@ -268,6 +275,8 @@ impl Default for PortalMonitor {
             status_url: crate::core::portal::DEFAULT_STATUS_URL.into(),
             login_url: crate::core::portal::DEFAULT_LOGIN_URL.into(),
             state: None,
+            remaining_secs: None,
+            remaining_at: None,
             last_check: None,
             failed_attempts: 0,
             next_login_at: None,
@@ -501,6 +510,8 @@ impl Service {
         self.portal.status_url = cfg.portal_status_url.clone();
         self.portal.login_url = cfg.portal_login_url.clone();
         self.portal.state = None;
+        self.portal.remaining_secs = None;
+        self.portal.remaining_at = None;
         self.portal.last_check = None;
         self.portal.failed_attempts = 0;
         self.portal.next_login_at = None;
@@ -1358,7 +1369,7 @@ impl Service {
             self.stop_without_known_installed(restore)
         };
         // Verifikasi radio benar-benar mati: Keluar/Stop tidak
-        // boleh mengaku bersih selagi SYH masih broadcast tanpa
+        // boleh mengaku bersih selagi hotspot masih broadcast tanpa
         // runtime. Masih Started -> force_stop sekali lagi,
         // tetap Started -> Stop gagal terlihat, app tidak keluar
         // senyap. Status tidak terbaca tidak menggagalkan Stop
@@ -1792,7 +1803,10 @@ impl Service {
         };
         self.portal.error_logged = false;
         match parse_status(&response.body) {
-            PortalStatus::LoggedIn { username } => {
+            PortalStatus::LoggedIn {
+                username,
+                remaining_secs,
+            } => {
                 let was_out = self.portal.state == Some(PortalState::LoggedOut);
                 if self.portal.state != Some(PortalState::LoggedIn) {
                     self.log(&format!(
@@ -1804,6 +1818,9 @@ impl Service {
                     ));
                 }
                 self.portal.state = Some(PortalState::LoggedIn);
+                self.portal.remaining_secs = remaining_secs;
+                self.portal.remaining_at =
+                    remaining_secs.map(|_| std::time::Instant::now());
                 self.portal.failed_attempts = 0;
                 self.portal.next_login_at = None;
                 self.portal.login_failed_notified = false;
@@ -1828,6 +1845,8 @@ impl Service {
                     self.portal_notify(UpstreamNotification::PortalLoggedOut);
                 }
                 self.portal.state = Some(PortalState::LoggedOut);
+                self.portal.remaining_secs = None;
+                self.portal.remaining_at = None;
                 self.try_portal_login(&response.body);
             }
             PortalStatus::Unknown => {
@@ -1839,6 +1858,8 @@ impl Service {
                     ));
                 }
                 self.portal.state = Some(PortalState::Unknown);
+                self.portal.remaining_secs = None;
+                self.portal.remaining_at = None;
             }
         }
     }
@@ -1886,9 +1907,10 @@ impl Service {
                     chap = parse_chap(&page.body);
                     cookies = page_cookies;
                     post_url = final_url;
-                    if parse_status(&page.body)
-                        == (PortalStatus::LoggedIn { username: None })
-                    {
+                    if matches!(
+                        parse_status(&page.body),
+                        PortalStatus::LoggedIn { .. }
+                    ) {
                         // Sudah login di antara cek dan percobaan.
                         self.portal.state = Some(PortalState::LoggedIn);
                         return;
@@ -1924,7 +1946,10 @@ impl Service {
         };
         match self.portal_get(&status_url) {
             Ok((page, _, _)) => match parse_status(&page.body) {
-                PortalStatus::LoggedIn { username } => {
+                PortalStatus::LoggedIn {
+                    username,
+                    remaining_secs,
+                } => {
                     self.log(&format!(
                         "portal voucher: login otomatis BERHASIL, sesi aktif{}",
                         username
@@ -1933,6 +1958,9 @@ impl Service {
                             .unwrap_or_default()
                     ));
                     self.portal.state = Some(PortalState::LoggedIn);
+                    self.portal.remaining_secs = remaining_secs;
+                    self.portal.remaining_at =
+                        remaining_secs.map(|_| std::time::Instant::now());
                     self.portal.failed_attempts = 0;
                     self.portal.next_login_at = None;
                     self.portal.login_failed_notified = false;
@@ -1978,7 +2006,7 @@ impl Service {
     /// nyala. Reconnect HANYA bila asosiasi Wi-Fi benar-benar
     /// putus (adapter down/tidak ada IP), memakai profil
     /// tersimpan yang sama tanpa ganti MAC/identitas dan tanpa
-    /// menyentuh captive portal/sesi voucher (syarat user:
+    /// menyentuh captive portal/sesi voucher (syarat Syahril:
     /// watchdog tidak boleh bikin voucher login ulang). Bila
     /// masih terasosiasi tapi gateway/DNS mati, TIDAK ada
     /// disconnect/kick agresif — cukup deteksi+log+status,
@@ -2979,6 +3007,16 @@ impl Service {
                 Some(PortalState::LoggedOut) => Some(false),
                 _ => None,
             },
+            portal_remaining_secs: match (
+                self.portal.remaining_secs,
+                self.portal.remaining_at,
+            ) {
+                (Some(secs), Some(at)) => {
+                    Some(secs.saturating_sub(at.elapsed().as_secs()))
+                }
+                (Some(secs), None) => Some(secs),
+                _ => None,
+            },
             recovering: self.orphan_recovery_pending,
             runtime_alive: self.router.as_ref().map(|r| r.alive()).unwrap_or(false),
         }
@@ -3021,6 +3059,22 @@ impl Service {
         );
         if snap.recovering {
             out.push_str("\npemulihan_otomatis=berjalan/menunggu retry");
+        }
+        if snap.portal_monitor_enabled {
+            out.push_str(&format!(
+                "\nportal_voucher={}",
+                match snap.portal_logged_in {
+                    Some(true) => "sesi aktif",
+                    Some(false) => "sesi logout",
+                    None => "belum terbaca",
+                }
+            ));
+            if let Some(secs) = snap.portal_remaining_secs {
+                out.push_str(&format!(
+                    "\nsisa_voucher={} ({secs} detik)",
+                    format_remaining(secs, false)
+                ));
+            }
         }
         if let Some(e) = &snap.last_error {
             out.push_str(&format!("\nerror_terakhir={e}"));

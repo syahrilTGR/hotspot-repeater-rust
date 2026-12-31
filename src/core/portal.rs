@@ -39,7 +39,12 @@ pub fn mask_code(code: &str) -> String {
 pub enum PortalStatus {
     /// Sesi aktif. Username dari sapaan "Hi, <kode>" halaman
     /// status MikroTik bila terbaca.
-    LoggedIn { username: Option<String> },
+    LoggedIn {
+        username: Option<String>,
+        /// Sisa waktu voucher dari halaman status
+        /// (`SisaWaktu`/`session-time-left`), bila terbaca.
+        remaining_secs: Option<u64>,
+    },
     /// Halaman login / form username-password tampil.
     LoggedOut,
     /// Halaman tidak dikenali (portal lain, error, kosong).
@@ -118,6 +123,178 @@ fn parse_hi_username(text: &str) -> Option<String> {
     None
 }
 
+
+/// Durasi gaya MikroTik: `6d12h41m13s`, `8m36s`, `1w2d`,
+/// atau `12:41:13` / `41:13`. Mengembalikan total detik.
+pub fn parse_mikrotik_duration(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.contains(':') {
+        let parts: Vec<&str> = text.split(':').collect();
+        if !(2..=3).contains(&parts.len()) {
+            return None;
+        }
+        let mut total: u64 = 0;
+        for part in &parts {
+            let value: u64 = part.trim().parse().ok()?;
+            total = total.checked_mul(60)?.checked_add(value)?;
+        }
+        return Some(total);
+    }
+    let mut total: u64 = 0;
+    let mut number: Option<u64> = None;
+    let mut seen = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            number = Some(
+                number
+                    .unwrap_or(0)
+                    .checked_mul(10)?
+                    .checked_add(c as u64 - '0' as u64)?,
+            );
+        } else if c.is_whitespace() {
+            continue;
+        } else {
+            let multiplier = match c.to_ascii_lowercase() {
+                'w' => 7 * 24 * 3600,
+                'd' => 24 * 3600,
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            total = total.checked_add(number.take()?.checked_mul(multiplier)?)?;
+            seen = true;
+        }
+    }
+    if seen && number.is_none() {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Token durasi pertama di teks sesudah posisi `from`
+/// (mis. `6d12h41m13s` atau `12:41:13`).
+fn duration_token_after(text: &str, from: usize) -> Option<u64> {
+    let rest = &text[from.min(text.len())..];
+    for token in rest.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || c == ':')
+    }) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(secs) = parse_mikrotik_duration(token) {
+            return Some(secs);
+        }
+        // Token pertama yang bukan durasi berarti penanda ini
+        // tidak membawa nilai; jangan melompat ke angka jauh
+        // (uptime/bytes) yang bukan sisa voucher.
+        return None;
+    }
+    None
+}
+
+/// Sisa waktu voucher dari halaman status MikroTik.
+///
+/// Template RANS (dan banyak template MikroTik kustom)
+/// menulis dua `var time="..."`: pertama uptime sesi yang
+/// diisi ke elemen `Connected`, kedua sisa voucher yang
+/// diisi ke elemen `SisaWaktu`. Yang diambil adalah
+/// assignment terakhir SEBELUM penyebutan `SisaWaktu`,
+/// bukan yang pertama. Fallback template standar:
+/// `session-time-left` / "time left" diikuti durasi.
+pub fn parse_remaining_secs(html: &str) -> Option<u64> {
+    let lower = html.to_lowercase();
+    // Semua penyebutan SisaWaktu, dari yang terakhir: elemen
+    // tabel `<td id="SisaWaktu">` muncul SEBELUM script yang
+    // mengisinya, jadi kemunculan pertama tidak membawa nilai;
+    // yang membawa adalah getElementById("SisaWaktu") di akhir
+    // script, dengan var time sisa tepat sebelumnya.
+    let mut positions: Vec<usize> = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("sisawaktu") {
+        positions.push(from + pos);
+        from += pos + "sisawaktu".len();
+    }
+    for pos in positions.iter().rev() {
+        let before = &html[..*pos];
+        // Cari var time="..." terakhir sebelum penyebutan ini.
+        let mut search = before;
+        loop {
+            let Some(var_pos) = search.rfind("var time") else {
+                break;
+            };
+            let rest = &search[var_pos + "var time".len()..];
+            if let Some(eq) = rest.find('=') {
+                let value = rest[eq + 1..].trim_start();
+                if let Some(quote) = value.chars().next() {
+                    if quote == '"' || quote == '\'' {
+                        if let Some(end) = value[1..].find(quote) {
+                            if let Some(secs) =
+                                parse_mikrotik_duration(&value[1..1 + end])
+                            {
+                                return Some(secs);
+                            }
+                        }
+                    }
+                }
+            }
+            search = &search[..var_pos];
+        }
+        // Elemen SisaWaktu berisi durasi langsung.
+        if let Some(secs) =
+            duration_token_after(html, pos + "sisawaktu".len())
+        {
+            return Some(secs);
+        }
+    }
+    for marker in ["session-time-left", "session time left", "time left"] {
+        if let Some(pos) = lower.find(marker) {
+            if let Some(secs) = duration_token_after(html, pos + marker.len()) {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
+/// Format sisa voucher untuk status GUI: hari/jam/menit
+/// (detik hanya bila di bawah semenit).
+pub fn format_remaining(secs: u64, english: bool) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    let unit = |value: u64, id: &str, en_one: &str, en_many: &str| {
+        if english {
+            format!("{value} {}", if value == 1 { en_one } else { en_many })
+        } else {
+            format!("{value} {id}")
+        }
+    };
+    if days > 0 {
+        format!(
+            "{} {} {}",
+            unit(days, "hari", "day", "days"),
+            unit(hours, "jam", "hour", "hours"),
+            unit(minutes, "menit", "minute", "minutes")
+        )
+    } else if hours > 0 {
+        format!(
+            "{} {}",
+            unit(hours, "jam", "hour", "hours"),
+            unit(minutes, "menit", "minute", "minutes")
+        )
+    } else if minutes > 0 {
+        unit(minutes, "menit", "minute", "minutes")
+    } else {
+        unit(seconds, "detik", "second", "seconds")
+    }
+}
+
 /// Klasifikasi halaman status/login MikroTik. Urutan penting:
 /// sapaan Hi menang (status aktif), form login sesudahnya
 /// (logout), penanda "logged in"/logout+uptime terakhir.
@@ -137,6 +314,7 @@ pub fn parse_status(html: &str) -> PortalStatus {
         if !has_password_field {
             return PortalStatus::LoggedIn {
                 username: Some(username),
+                remaining_secs: parse_remaining_secs(html),
             };
         }
     }
@@ -155,7 +333,10 @@ pub fn parse_status(html: &str) -> PortalStatus {
         || (lower.contains("uptime")
             && (html_lower.contains("logout") || lower.contains("log out")))
     {
-        return PortalStatus::LoggedIn { username: None };
+        return PortalStatus::LoggedIn {
+            username: None,
+            remaining_secs: parse_remaining_secs(html),
+        };
     }
     PortalStatus::Unknown
 }
@@ -596,7 +777,8 @@ mod tests {
         assert_eq!(
             parse_status(html),
             PortalStatus::LoggedIn {
-                username: Some("voucher42".into())
+                username: Some("voucher42".into()),
+                remaining_secs: None,
             }
         );
         // Sapaan generik + form = logout, bukan kode.
@@ -613,10 +795,60 @@ mod tests {
         let logged = "<h1>You are logged in</h1><a href=\"status\">here</a>";
         assert_eq!(
             parse_status(logged),
-            PortalStatus::LoggedIn { username: None }
+            PortalStatus::LoggedIn {
+                username: None,
+                remaining_secs: None,
+            }
         );
         assert_eq!(parse_status("<p>halo</p>"), PortalStatus::Unknown);
         assert_eq!(parse_status(""), PortalStatus::Unknown);
+    }
+
+    #[test]
+    fn remaining_from_sisawaktu_not_connected_uptime() {
+        // Persis pola template RANS: var time pertama uptime
+        // (Connected), kedua sisa voucher (SisaWaktu).
+        let html = r#"<h1>Hi, voucher42!</h1><td>Connected</td>
+            <td id="Connected" align="right"></td><td>Left</td>
+            <td id="SisaWaktu" align="right"></td>
+            <script>
+            var time="8m36s";sisawaktu=time;document.getElementById("Connected").innerHTML=sisawaktu;
+            var time="6d12h41m13s";sisawaktu=time;document.getElementById("SisaWaktu").innerHTML=sisawaktu;
+            </script>"#;
+        assert_eq!(
+            parse_remaining_secs(html),
+            Some(6 * 86400 + 12 * 3600 + 41 * 60 + 13)
+        );
+        assert_eq!(
+            parse_status(html),
+            PortalStatus::LoggedIn {
+                username: Some("voucher42".into()),
+                remaining_secs: Some(6 * 86400 + 12 * 3600 + 41 * 60 + 13),
+            }
+        );
+        // Template standar MikroTik.
+        assert_eq!(
+            parse_remaining_secs("<p>session time left 1d2h3m</p>"),
+            Some(86400 + 2 * 3600 + 3 * 60)
+        );
+        assert_eq!(parse_remaining_secs("<p>Hi, x!</p>"), None);
+    }
+
+    #[test]
+    fn duration_and_format_remaining() {
+        assert_eq!(parse_mikrotik_duration("1w2d"), Some(9 * 86400));
+        assert_eq!(parse_mikrotik_duration("12:41:13"), Some(12 * 3600 + 41 * 60 + 13));
+        assert_eq!(parse_mikrotik_duration("41:13"), Some(41 * 60 + 13));
+        assert_eq!(parse_mikrotik_duration("abc"), None);
+        assert_eq!(parse_mikrotik_duration("6x"), None);
+        assert_eq!(parse_mikrotik_duration(""), None);
+        let secs = 6 * 86400 + 12 * 3600 + 41 * 60 + 13;
+        assert_eq!(format_remaining(secs, false), "6 hari 12 jam 41 menit");
+        assert_eq!(format_remaining(secs, true), "6 days 12 hours 41 minutes");
+        assert_eq!(format_remaining(3600 + 60, false), "1 jam 1 menit");
+        assert_eq!(format_remaining(3600 + 60, true), "1 hour 1 minute");
+        assert_eq!(format_remaining(45, false), "45 detik");
+        assert_eq!(format_remaining(45, true), "45 seconds");
     }
 
     #[test]

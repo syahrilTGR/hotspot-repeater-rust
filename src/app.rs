@@ -3262,14 +3262,24 @@ impl App {
             }
         }
         if self.snapshot.portal_monitor_enabled {
-            status_lines.push(
-                match self.snapshot.portal_logged_in {
-                    Some(true) => self.t().portal_status_active,
-                    Some(false) => self.t().portal_status_logged_out,
-                    None => self.t().portal_status_unknown,
-                }
-                .to_string(),
-            );
+            let t = self.t();
+            let line = match self.snapshot.portal_logged_in {
+                Some(true) => match self.snapshot.portal_remaining_secs {
+                    Some(secs) => format!(
+                        "{}, {} {}.",
+                        t.portal_status_active.trim_end_matches('.'),
+                        t.portal_remaining,
+                        crate::core::portal::format_remaining(
+                            secs,
+                            self.language == Language::En,
+                        )
+                    ),
+                    None => t.portal_status_active.to_string(),
+                },
+                Some(false) => t.portal_status_logged_out.to_string(),
+                None => t.portal_status_unknown.to_string(),
+            };
+            status_lines.push(line);
         }
         if let Some((_, busy)) = self.busy {
             status_lines.push(busy.to_string());
