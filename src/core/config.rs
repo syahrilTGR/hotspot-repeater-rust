@@ -346,6 +346,7 @@ impl Config {
     /// Simpan, bukan saat logout pertama. Config lama yang
     /// sudah terisi tidak diubah.
     pub fn validate_portal(&self) -> Result<(), String> {
+        let mut parsed = Vec::new();
         for (label, url) in [
             ("URL status portal", &self.portal_status_url),
             ("URL login portal", &self.portal_login_url),
@@ -357,9 +358,20 @@ impl Config {
                     ));
                 }
             } else {
-                parse_portal_url(url)
-                    .map_err(|e| format!("{label}: {e}"))?;
+                parsed.push(
+                    parse_portal_url(url)
+                        .map_err(|e| format!("{label}: {e}"))?,
+                );
             }
+        }
+        // Status + login wajib satu origin: target POST kode
+        // voucher terkunci ke origin yang sama dengan halaman
+        // status yang dipantau.
+        if parsed.len() == 2 && !parsed[0].same_origin(&parsed[1]) {
+            return Err(
+                "URL status dan login portal harus satu origin (host+port sama)"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -805,6 +817,13 @@ mod tests {
         let mut bad = Config::default();
         bad.portal_status_url = "https://portal.example/status".into();
         assert!(bad.validate_portal().is_err());
+        // Beda origin status/login ditolak; localhost ditolak.
+        let mut cross = Config::default();
+        cross.portal_status_url = "http://portal.example/status".into();
+        cross.portal_login_url = "http://evil.example/login".into();
+        assert!(cross.validate_portal().is_err());
+        cross.portal_login_url = "http://localhost/login".into();
+        assert!(cross.validate_portal().is_err());
     }
 
     #[test]

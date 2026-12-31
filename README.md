@@ -84,21 +84,31 @@ old hardware with old GPU drivers.
 - **Anti-sleep + WLAN power saving off** while the hotspot is active
   (both optional).
 - **Voucher portal monitor + auto login (MikroTik)** — the service
-  checks the portal status page every 60 s (status and login URLs
-  are filled in Settings; both fields are empty by default). A logout is detected from the status page, notified in the
+  probes the portal login page every 60 s (status and login URLs are
+  filled in Settings; both fields are empty by default and must share
+  one origin). A logout is detected from the probe, notified in the
   tray, and — with the separate **Auto login** toggle on — logged back
   in automatically (username = password = voucher code, CHAP MD5 when
-  the portal sends a challenge, verified against the status page,
-  retry with backoff). The main status line also shows the voucher
-  time remaining read from the status page (`SisaWaktu` /
-  session-time-left), counting down between checks. The voucher code
-  is stored DPAPI-encrypted
-  (machine scope), never plaintext, and only ever logged masked.
+  the portal sends a challenge, verified by probe, retry with backoff,
+  stops after 10 failures). The status page that contains the code is
+  fetched at most every 10 minutes, only for the voucher time
+  remaining shown on the main status line. Portal requests are pinned
+  to the upstream gateway/DNS addresses and redirects/POST stay on
+  the configured origin. The voucher code is stored DPAPI-encrypted
+  (machine scope), never plaintext, never prefilled into the GUI, and
+  never logged; if the data-folder ACL cannot be locked, auto login
+  fails closed.
 - **Upstream watchdog** — probes the gateway/DNS every 30 s, declares
   an outage after ~90 s, reconnects the same saved WiFi profile (never
   touches the voucher/captive-portal session), updates NAT if the
   upstream IP changes, and can reboot as a last resort after ~3 min
   with anti-loop cooldown.
+- **Sole DHCP server in Router mode** — starting Router mode turns off
+  conflicting Windows ICS sharing (and stops the stale SharedAccess
+  allocator that keeps answering on 192.168.137.1), so this app's DHCP
+  is the only one answering. Clients found on a foreign subnet are
+  shown in the table and forced to renew their lease
+  (DHCP FORCERENEW) back into the hotspot pool.
 - **Self-recovery** — an orphaned radio (Started with no runtime) or a
   dead runtime thread is recovered automatically with a clean
   Stop+Start; Start/Stop stay locked while recovery runs.

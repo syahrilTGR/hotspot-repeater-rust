@@ -5,9 +5,20 @@
 //! lapisan Windows/service. Kode voucher TIDAK pernah masuk
 //! log/repo: yang boleh tampil hanya [`mask_code`].
 
-/// Jarak cek status portal. Logout voucher terdeteksi maks
-/// semenit; lebih rapat hanya membebani portal + radio tunggal.
+/// Jarak probe portal murah (halaman login, TANPA kode
+/// voucher di isinya). Logout terdeteksi maks semenit.
 pub const PORTAL_CHECK_SECS: u64 = 60;
+/// Jarak fetch halaman status penuh yang memuat kode
+/// voucher ("Hi, <kode>") + sisa waktu: jauh lebih jarang
+/// dari probe, hanya untuk menyegarkan sisa voucher.
+/// Fetch status juga terjadi sekali sesudah login berhasil
+/// dan saat probe tidak dikenali.
+pub const PORTAL_STATUS_FETCH_SECS: u64 = 600;
+/// Batas percobaan login otomatis gagal beruntun. Sesudah
+/// ini berhenti mencoba (kode salah/portal berubah tidak
+/// boleh dihajar selamanya); reset oleh sesi aktif terbaca
+/// atau perubahan setting portal.
+pub const LOGIN_MAX_FAILED_ATTEMPTS: u32 = 10;
 /// Backoff percobaan login gagal: 60, 120, 240, lalu mentok
 /// 300 detik. Portal yang menolak kode tidak boleh dihajar
 /// tiap cek, tapi sesi yang pulih sendiri tetap cepat login.
@@ -21,15 +32,15 @@ pub fn login_backoff_secs(failed_attempts: u32) -> u64 {
     (60u64 << shift).min(LOGIN_BACKOFF_MAX_SECS)
 }
 
-/// Samarkan kode voucher untuk log/status: dua karakter awal
-/// + akhir saja, cukup untuk memastikan kode yang terbaca
-/// sama dengan yang diisi user tanpa membocorkannya.
+/// Samarkan kode voucher untuk log/status: TIDAK ada
+/// karakter kode yang tampil sama sekali (mask ketat,
+/// Keberadaan kode cukup dibuktikan
+/// log "kode terisi (DPAPI)".
 pub fn mask_code(code: &str) -> String {
-    let chars: Vec<char> = code.trim().chars().collect();
-    match chars.len() {
-        0 => "(kosong)".to_string(),
-        1..=4 => "***".to_string(),
-        n => format!("{}{}***{}{}", chars[0], chars[1], chars[n - 2], chars[n - 1]),
+    if code.trim().is_empty() {
+        "(kosong)".to_string()
+    } else {
+        "***".to_string()
     }
 }
 
@@ -587,6 +598,33 @@ impl PortalUrl {
     pub fn authority(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+    /// Origin sama = host (case-insensitive) + port sama.
+    /// Redirect + target POST login dikunci ke satu origin:
+    /// portal yang membelokkan ke host lain tidak boleh
+    /// menerima kode voucher.
+    pub fn same_origin(&self, other: &PortalUrl) -> bool {
+        self.port == other.port
+            && self.host.eq_ignore_ascii_case(&other.host)
+    }
+}
+
+/// Host portal terlarang di level URL: localhost dan
+/// IP loopback/link-local/unspecified/multicast tidak
+/// pernah portal voucher sah (SSRF ke layanan lokal).
+/// Pin resolusi ke gateway/DNS upstream ada di service.
+pub fn portal_host_forbidden(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast();
+    }
+    false
 }
 
 pub fn parse_portal_url(url: &str) -> Result<PortalUrl, String> {
@@ -616,6 +654,11 @@ pub fn parse_portal_url(url: &str) -> Result<PortalUrl, String> {
     if host.chars().any(|c| c.is_whitespace()) {
         return Err(format!("host URL portal tidak valid: {url}"));
     }
+    if portal_host_forbidden(&host) {
+        return Err(format!(
+            "host URL portal terlarang (localhost/link-local): {url}"
+        ));
+    }
     Ok(PortalUrl {
         host,
         port,
@@ -623,11 +666,24 @@ pub fn parse_portal_url(url: &str) -> Result<PortalUrl, String> {
     })
 }
 
-/// Selesaikan Location redirect relatif terhadap URL asal.
+/// Selesaikan Location redirect relatif terhadap URL asal,
+/// terkunci satu origin: redirect absolut ke host/port lain
+/// ditolak (kode voucher tidak boleh menyeberang origin).
 pub fn resolve_redirect(base: &PortalUrl, location: &str) -> Result<PortalUrl, String> {
     let location = location.trim();
     if location.starts_with("http://") {
-        return parse_portal_url(location);
+        let target = parse_portal_url(location)?;
+        if !base.same_origin(&target) {
+            return Err(format!(
+                "redirect portal menyeberang origin ({} -> {}), ditolak",
+                base.authority(),
+                target.authority()
+            ));
+        }
+        return Ok(target);
+    }
+    if location.starts_with("//") {
+        return Err("redirect portal protocol-relative ditolak".into());
     }
     if let Some(path) = location.strip_prefix('/') {
         return Ok(PortalUrl {
@@ -764,8 +820,8 @@ mod tests {
     fn mask_never_shows_full_code() {
         assert_eq!(mask_code(""), "(kosong)");
         assert_eq!(mask_code("abcd"), "***");
-        assert_eq!(mask_code("abcdef"), "ab***ef");
-        assert!(!mask_code("rahasia123").contains("hasia"));
+        assert_eq!(mask_code("abcdef"), "***");
+        assert!(!mask_code("rahasia123").contains("rahasia"));
     }
 
     #[test]
@@ -804,7 +860,7 @@ mod tests {
 
     #[test]
     fn remaining_from_sisawaktu_not_connected_uptime() {
-        // Persis pola template RANS: var time pertama uptime
+        // Persis pola template portal: var time pertama uptime
         // (Connected), kedua sisa voucher (SisaWaktu).
         let html = r#"<h1>Hi, voucher42!</h1><td>Connected</td>
             <td id="Connected" align="right"></td><td>Left</td>
@@ -891,6 +947,19 @@ mod tests {
             chap_password(1, "kode", &[2, 3]),
             md5_hex(&[1, b'k', b'o', b'd', b'e', 2, 3])
         );
+    }
+
+    #[test]
+    fn redirect_locked_to_one_origin_and_host_forbidden() {
+        let base = parse_portal_url("http://portal.local/login").unwrap();
+        assert!(resolve_redirect(&base, "http://portal.local/status").is_ok());
+        assert!(resolve_redirect(&base, "http://evil.local/status").is_err());
+        assert!(resolve_redirect(&base, "http://portal.local:8080/status").is_err());
+        assert!(resolve_redirect(&base, "//evil.local/status").is_err());
+        assert!(parse_portal_url("http://localhost/status").is_err());
+        assert!(parse_portal_url("http://127.0.0.1/status").is_err());
+        assert!(parse_portal_url("http://169.254.1.1/status").is_err());
+        assert!(parse_portal_url("http://10.10.0.1/status").is_ok());
     }
 
     #[test]

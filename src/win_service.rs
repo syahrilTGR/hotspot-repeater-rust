@@ -164,17 +164,19 @@ pub fn run_service_dispatcher() -> Result<(), WinError> {
 
 /// Kunci ACL folder ProgramData (SYSTEM+Administrators saja):
 /// config mengandung passphrase plaintext dan default
-/// ProgramData memberi Users hak baca. Best-effort terlog:
-/// kegagalan icacls tidak boleh mematikan hotspot, tapi juga
-/// tidak boleh senyap.
-fn lock_data_dir(paths: &AppPaths, logger: &Logger) {
+/// ProgramData memberi Users hak baca. Mengembalikan true
+/// hanya bila SEMUA pass icacls sukses; false membuat
+/// login otomatis portal fail-closed (blob DPAPI tidak
+/// dibuka), hotspot sendiri tetap jalan.
+fn lock_data_dir(paths: &AppPaths, logger: &Logger) -> bool {
     if let Err(e) = std::fs::create_dir_all(&paths.dir) {
         let _ = logger.log_at(
             &local_timestamp(),
             &format!("PERINGATAN folder data service gagal dibuat: {e}"),
         );
-        return;
+        return false;
     }
+    let mut locked = true;
     // Dua pass (folder, lalu isi existing eksplisit): pass
     // kedua yang memperbaiki file ber-ACL kosong warisan bug
     // grant nama grup + (OI)(CI) /T. Keduanya dicoba walau
@@ -186,6 +188,7 @@ fn lock_data_dir(paths: &AppPaths, logger: &Logger) {
         match run_quiet("icacls.exe", args.iter()) {
             Ok(output) if output.status.success() => {}
             Ok(output) => {
+                locked = false;
                 let _ = logger.log_at(
                     &local_timestamp(),
                     &format!(
@@ -198,6 +201,7 @@ fn lock_data_dir(paths: &AppPaths, logger: &Logger) {
                 );
             }
             Err(e) => {
+                locked = false;
                 let _ = logger.log_at(
                     &local_timestamp(),
                     &format!("PERINGATAN icacls tidak bisa dijalankan: {e}"),
@@ -205,6 +209,7 @@ fn lock_data_dir(paths: &AppPaths, logger: &Logger) {
             }
         }
     }
+    locked
 }
 
 /// Loop host runtime. Mengembalikan exit code service
@@ -229,10 +234,11 @@ fn host_loop() -> u32 {
             paths.dir.display()
         ));
     }
-    lock_data_dir(&paths, &logger);
+    let acl_locked = lock_data_dir(&paths, &logger);
 
     let mut service = Service::new(paths.clone());
     service.set_owner(RuntimeOwner::Service);
+    service.set_data_acl_locked(acl_locked);
     let preserve_radio = Arc::new(AtomicBool::new(false));
 
     let (msg_tx, msg_rx) = channel::<HostMessage>();

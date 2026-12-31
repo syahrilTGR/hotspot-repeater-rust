@@ -7,7 +7,9 @@
 //! (worker GUI / proses CLI): WinWlan/WinIcs tidak Sync dan COM
 //! diinisialisasi di thread pemanggil.
 
-use crate::core::clients::{format_mac, new_client_macs, parse_mac, Client};
+use crate::core::clients::{
+    format_mac, new_client_macs, parse_mac, Client, Ipv4Subnet,
+};
 use crate::core::config::{
     backup_config_on_start, BandwidthLimit, Config, DnsMode, Mode,
 };
@@ -29,7 +31,8 @@ use crate::core::portal::{
     login_backoff_secs, login_body, mask_code, parse_chap, parse_http_response,
     format_remaining, parse_portal_url, parse_status, resolve_redirect, HttpResponse,
     PortalStatus,
-    PortalUrl, PORTAL_CHECK_SECS,
+    PortalUrl, LOGIN_MAX_FAILED_ATTEMPTS, PORTAL_CHECK_SECS,
+    PORTAL_STATUS_FETCH_SECS,
 };
 use crate::core::control::{classify_health, Health};
 use crate::core::service_mode::RuntimeOwner;
@@ -40,7 +43,7 @@ use crate::core::state::{
     PersistedState, RecoveryKind, RetryDecision,
 };
 use crate::win::{
-    adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, autostart_installed,
+    adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, arp_foreign_clients, autostart_installed,
     hosted_adapter_index,
     install_autostart, is_admin, list_adapters, local_minutes_of_day, local_timestamp,
     remove_autostart,
@@ -155,6 +158,10 @@ pub struct Service {
     dns_shared: std::net::Ipv4Addr,
     anti_sleep: Option<AntiSleepGuard>,
     known_client_macs: Option<std::collections::HashSet<[u8; 6]>>,
+    /// Terakhir FORCERENEW per MAC klien subnet asing
+    /// (throttle 60 detik supaya tidak membanjiri klien yang
+    /// mengabaikannya).
+    foreign_force_last: std::collections::HashMap<[u8; 6], std::time::Instant>,
     mode: Mode,
     persisted: Option<PersistedState>,
     running: bool,
@@ -261,6 +268,13 @@ struct PortalMonitor {
     remaining_secs: Option<u64>,
     remaining_at: Option<std::time::Instant>,
     last_check: Option<std::time::Instant>,
+    /// Fetch halaman status penuh terakhir (berisi kode):
+    /// jauh lebih jarang dari probe login murah.
+    last_status_fetch: Option<std::time::Instant>,
+    /// ACL folder data terverifikasi terkunci. False =
+    /// fail-closed: kode DPAPI tidak dibuka, login otomatis
+    /// tidak dicoba.
+    acl_locked: bool,
     failed_attempts: u32,
     next_login_at: Option<std::time::Instant>,
     login_failed_notified: bool,
@@ -279,6 +293,8 @@ impl Default for PortalMonitor {
             remaining_secs: None,
             remaining_at: None,
             last_check: None,
+            last_status_fetch: None,
+            acl_locked: true,
             failed_attempts: 0,
             next_login_at: None,
             login_failed_notified: false,
@@ -356,6 +372,7 @@ impl Service {
             dns_shared: crate::core::router::GATEWAY,
             anti_sleep: None,
             known_client_macs: None,
+            foreign_force_last: std::collections::HashMap::new(),
             mode: persisted_mode.unwrap_or(Mode::Router),
             persisted,
             running,
@@ -464,6 +481,11 @@ impl Service {
         &mut self,
         cfg: &Config,
     ) -> Result<(), WinError> {
+        // Validasi portal di service juga, bukan hanya GUI:
+        // config lewat pipe tidak boleh melewati GUI.
+        cfg.validate_portal().map_err(|e| {
+            WinError::new("validasi portal", 0, e)
+        })?;
         cfg.save(&self.paths.config).map_err(|e| {
             WinError::new("simpan config", 0, e.to_string())
         })?;
@@ -514,6 +536,7 @@ impl Service {
         self.portal.remaining_secs = None;
         self.portal.remaining_at = None;
         self.portal.last_check = None;
+        self.portal.last_status_fetch = None;
         self.portal.failed_attempts = 0;
         self.portal.next_login_at = None;
         self.portal.login_failed_notified = false;
@@ -530,6 +553,20 @@ impl Service {
                 "terisi (DPAPI)"
             }
         ));
+    }
+
+    /// Hasil penguncian ACL folder data dari host service.
+    /// Gagal kunci = fail-closed portal: login otomatis
+    /// dimatikan sampai ACL terbukti terkunci.
+    pub fn set_data_acl_locked(&mut self, locked: bool) {
+        if self.portal.acl_locked != locked {
+            self.portal.acl_locked = locked;
+            self.log(&format!(
+                "ACL folder data {}; login otomatis portal {}",
+                if locked { "terkunci SYSTEM+Administrators" } else { "GAGAL dikunci" },
+                if locked { "diizinkan" } else { "dimatikan (fail-closed)" }
+            ));
+        }
     }
 
     fn fail<T>(&mut self, context: &str, err: WinError) -> Result<T, WinError> {
@@ -1007,8 +1044,85 @@ impl Service {
         }
     }
 
+    /// Matikan sharing ICS yang melibatkan adapter upstream/
+    /// hotspot kita. Mode Router wajib DHCP app satu-satunya
+    /// yang menjawab: sisa ICS (MyPublicWiFi mode ICS, ncpa
+    /// manual, sesi lama) membuat allocator SharedAccess
+    /// membagikan lease 192.168.137.x berdampingan pool kita,
+    /// klien subnet asing tidak bisa komunikasi dengan
+    /// gateway/NAT (kejadian 31 Des 2026). Mengembalikan
+    /// pasangan (public, private) lama bila lengkap, untuk
+    /// kewajiban restore saat Stop. Gagal mematikan =
+    /// error: Start tidak boleh mengaku DHCP tunggal.
+    fn disable_conflicting_ics(
+        &mut self,
+        upstream_idx: u32,
+        hotspot_idx: u32,
+    ) -> Result<Option<(u32, u32)>, WinError> {
+        let active = self.ics.active_sharing()?;
+        let conflicting: Vec<u32> = active
+            .iter()
+            .map(|a| a.index)
+            .filter(|i| *i == upstream_idx || *i == hotspot_idx)
+            .collect();
+        if conflicting.is_empty() {
+            // Sharing COM mati tapi socket allocator
+            // SharedAccess bisa tetap bind 137.1:67 (basi):
+            // stop service-nya bila tidak ada sharing aktif
+            // sama sekali, supaya DHCP app benar-benar
+            // satu-satunya yang menjawab.
+            if active.is_empty() && self.ics.stop_shared_access()? {
+                self.log(
+                    "service SharedAccess dihentikan (allocator DHCP ICS basi); DHCP app satu-satunya",
+                );
+            }
+            return Ok(None);
+        }
+        let pair = match (
+            active.iter().find(|a| a.kind == SharingKind::Public),
+            active.iter().find(|a| a.kind == SharingKind::Private),
+        ) {
+            (Some(public), Some(private)) if public.index != private.index => {
+                Some((public.index, private.index))
+            }
+            _ => None,
+        };
+        self.log(&format!(
+            "ICS aktif melibatkan adapter kita {conflicting:?} (pasangan lama {pair:?}); dimatikan supaya DHCP Mode Router satu-satunya yang menjawab"
+        ));
+        let disabled = self.ics.disable_active(&conflicting)?;
+        let still: Vec<u32> = self
+            .ics
+            .active_sharing()?
+            .iter()
+            .map(|a| a.index)
+            .filter(|i| *i == upstream_idx || *i == hotspot_idx)
+            .collect();
+        if !still.is_empty() {
+            return Err(WinError::new(
+                "matikan ICS konflik Mode Router",
+                0,
+                format!("sharing ICS masih aktif di indeks {still:?} sesudah DisableSharing"),
+            ));
+        }
+        self.log(&format!(
+            "ICS konflik dimatikan di indeks {disabled:?}"
+        ));
+        if self.ics.active_sharing()?.is_empty()
+            && self.ics.stop_shared_access()?
+        {
+            self.log(
+                "service SharedAccess dihentikan (allocator DHCP ICS); DHCP app satu-satunya",
+            );
+        }
+        Ok(pair)
+    }
+
     pub fn start(&mut self, cfg: &Config) -> Result<(), WinError> {
         self.require_admin()?;
+        cfg.validate_portal().map_err(|e| {
+            WinError::new("validasi portal", 0, e)
+        })?;
         self.reload_persisted();
         if let Some(e) = &self.state_load_error {
             let err = WinError::new(
@@ -1083,6 +1197,12 @@ impl Service {
                     return self.fail("start router: IP upstream", err);
                 }
                 Err(e) => return self.fail("start router: IP upstream", e),
+            };
+            let router_old_ics = match self
+                .disable_conflicting_ics(upstream.index, hotspot_idx)
+            {
+                Ok(pair) => pair,
+                Err(e) => return self.fail("start router: matikan ICS konflik", e),
             };
             match start_hotspot_router(&mut self.wlan, cfg, &|d| std::thread::sleep(d)) {
                 Ok(()) => {}
@@ -1189,7 +1309,7 @@ impl Service {
                     return self.fail("start router runtime", e);
                 }
             }
-            crate::core::hotspot::StartOutcome { old_ics_indices: None }
+            crate::core::hotspot::StartOutcome { old_ics_indices: router_old_ics }
         } else {
             match start_hotspot(
                 &mut self.wlan,
@@ -1216,7 +1336,9 @@ impl Service {
             mode: Some(cfg.mode),
             old_ics_indices: match installed {
                 Some(pair) => merge_old_ics(previous_old, outcome.old_ics_indices, pair),
-                None => previous_old,
+                // Router: ICS konflik yang dimatikan saat Start
+                // jadi kewajiban restore Stop berikutnya.
+                None => outcome.old_ics_indices.or(previous_old),
             },
             installed_ics: installed,
             upstream_name: Some(upstream.name.clone()),
@@ -1654,6 +1776,40 @@ impl Service {
     }
 
 
+    /// Pin host portal: alamat yang boleh dituju request
+    /// portal hanyalah gateway + DNS adapter upstream
+    /// (portal MikroTik hidup di gateway/DNS voucher).
+    /// Resolusi ke alamat lain (DNS rebinding, redirect
+    /// jahat, config salah) ditolak sebelum koneksi.
+    fn portal_pin_addrs(&self) -> std::collections::HashSet<std::net::Ipv4Addr> {
+        let mut pins = std::collections::HashSet::new();
+        if let Ok(adapters) = list_adapters() {
+            let choices: Vec<AdapterChoice> = adapters
+                .iter()
+                .map(|a| AdapterChoice {
+                    name: a.name.clone(),
+                    description: a.description.clone(),
+                    index: a.index,
+                    is_up: a.is_up,
+                    is_hosted_virtual: a.is_hosted_virtual,
+                })
+                .collect();
+            let upstream_name = self
+                .persisted
+                .as_ref()
+                .and_then(|s| s.upstream_name.as_deref());
+            if let Some(up) = pick_upstream(&choices, upstream_name) {
+                if let Ok(Some(gw)) = adapter_gateway(up.index) {
+                    pins.insert(gw);
+                }
+                if let Ok(dns) = adapter_dns_servers(up.index) {
+                    pins.extend(dns);
+                }
+            }
+        }
+        pins
+    }
+
     /// Satu request HTTP portal (tanpa TLS, portal MikroTik
     /// lokal). Timeout pendek: ini jalan di thread service,
     /// pipe snapshot tidak boleh tertahan lama.
@@ -1666,13 +1822,33 @@ impl Service {
     ) -> Result<HttpResponse, String> {
         use std::io::{Read, Write};
         use std::net::ToSocketAddrs;
+        let pins = self.portal_pin_addrs();
+        if pins.is_empty() {
+            return Err(
+                "pin host portal tidak tersedia (gateway/DNS upstream tidak terbaca); request ditolak"
+                    .into(),
+            );
+        }
         let addrs: Vec<_> = url
             .authority()
             .to_socket_addrs()
             .map_err(|e| format!("resolusi {} gagal: {e}", url.host))?
+            .filter(|addr| match addr.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    !ip.is_loopback()
+                        && !ip.is_link_local()
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && pins.contains(&ip)
+                }
+                std::net::IpAddr::V6(_) => false,
+            })
             .collect();
         if addrs.is_empty() {
-            return Err(format!("resolusi {} kosong", url.host));
+            return Err(format!(
+                "resolusi {} tidak menunjuk gateway/DNS upstream {pins:?}; request portal ditolak (pin host)",
+                url.host
+            ));
         }
         let timeout = Duration::from_secs(3);
         let mut stream = None;
@@ -1766,44 +1942,17 @@ impl Service {
         }
     }
 
-    /// Cek status portal berkala + login otomatis saat logout.
-    /// Dipanggil dari tick watchdog 30 detik, di-throttle
-    /// PORTAL_CHECK_SECS di sini. Semua log kode tersamar.
-    fn check_portal(&mut self) {
-        if !self.portal.enabled {
-            return;
-        }
-        if let Some(last) = self.portal.last_check {
-            if last.elapsed() < Duration::from_secs(PORTAL_CHECK_SECS) {
-                return;
-            }
-        }
-        self.portal.last_check = Some(std::time::Instant::now());
-        let status_url = match parse_portal_url(&self.portal.status_url) {
-            Ok(url) => url,
-            Err(e) => {
-                if !self.portal.error_logged {
-                    self.portal.error_logged = true;
-                    self.log(&format!("portal voucher: URL status tidak valid: {e}"));
-                }
-                return;
-            }
-        };
-        let (response, _final_url, _cookies) = match self.portal_get(&status_url) {
-            Ok(result) => result,
-            Err(e) => {
-                if !self.portal.error_logged {
-                    self.portal.error_logged = true;
-                    self.log(&format!(
-                        "portal voucher: cek status {} gagal: {e}",
-                        self.portal.status_url
-                    ));
-                }
-                return;
-            }
-        };
-        self.portal.error_logged = false;
-        match parse_status(&response.body) {
+    /// Terapkan hasil klasifikasi portal (dari probe login
+    /// murah atau fetch status penuh). `body` dipakai
+    /// mencari challenge CHAP saat logout. Sisa voucher
+    /// hanya diperbarui dari fetch status penuh.
+    fn handle_portal_status(
+        &mut self,
+        status: PortalStatus,
+        body: &str,
+        from_status_fetch: bool,
+    ) {
+        match status {
             PortalStatus::LoggedIn {
                 username,
                 remaining_secs,
@@ -1819,9 +1968,11 @@ impl Service {
                     ));
                 }
                 self.portal.state = Some(PortalState::LoggedIn);
-                self.portal.remaining_secs = remaining_secs;
-                self.portal.remaining_at =
-                    remaining_secs.map(|_| std::time::Instant::now());
+                if from_status_fetch {
+                    self.portal.remaining_secs = remaining_secs;
+                    self.portal.remaining_at =
+                        remaining_secs.map(|_| std::time::Instant::now());
+                }
                 self.portal.failed_attempts = 0;
                 self.portal.next_login_at = None;
                 self.portal.login_failed_notified = false;
@@ -1833,7 +1984,7 @@ impl Service {
             PortalStatus::LoggedOut => {
                 if self.portal.state != Some(PortalState::LoggedOut) {
                     self.log(
-                        "portal voucher: sesi LOGOUT terdeteksi dari halaman status",
+                        "portal voucher: sesi LOGOUT terdeteksi (probe halaman login)",
                     );
                     self.info = Some(
                         if self.portal.auto_login {
@@ -1848,19 +1999,135 @@ impl Service {
                 self.portal.state = Some(PortalState::LoggedOut);
                 self.portal.remaining_secs = None;
                 self.portal.remaining_at = None;
-                self.try_portal_login(&response.body);
+                self.try_portal_login(body);
             }
             PortalStatus::Unknown => {
                 if self.portal.state != Some(PortalState::Unknown) {
-                    self.log(&format!(
-                        "portal voucher: halaman status tidak dikenali (HTTP {}, {} byte); login otomatis tidak dicoba",
-                        response.status,
-                        response.body.len()
-                    ));
+                    self.log(
+                        "portal voucher: halaman portal tidak dikenali; login otomatis tidak dicoba",
+                    );
                 }
                 self.portal.state = Some(PortalState::Unknown);
                 self.portal.remaining_secs = None;
                 self.portal.remaining_at = None;
+            }
+        }
+    }
+
+    /// Fetch halaman status penuh (memuat kode voucher):
+    /// hanya untuk sisa voucher / verifikasi, jauh lebih
+    /// jarang dari probe. Gagal terlog sekali per episode.
+    fn fetch_portal_status_full(&mut self) {
+        let status_url = match parse_portal_url(&self.portal.status_url) {
+            Ok(url) => url,
+            Err(e) => {
+                if !self.portal.error_logged {
+                    self.portal.error_logged = true;
+                    self.log(&format!("portal voucher: URL status tidak valid: {e}"));
+                }
+                return;
+            }
+        };
+        self.portal.last_status_fetch = Some(std::time::Instant::now());
+        match self.portal_get(&status_url) {
+            Ok((response, _, _)) => {
+                self.portal.error_logged = false;
+                let status = parse_status(&response.body);
+                self.handle_portal_status(status, &response.body, true);
+            }
+            Err(e) => {
+                if !self.portal.error_logged {
+                    self.portal.error_logged = true;
+                    self.log(&format!(
+                        "portal voucher: cek status {} gagal: {e}",
+                        self.portal.status_url
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Cek portal berkala + login otomatis saat logout.
+    /// Probe murah dulu: GET halaman login tiap
+    /// PORTAL_CHECK_SECS (isinya "You are logged in" atau
+    /// form, TANPA kode voucher). Halaman status penuh yang
+    /// memuat kode hanya di-fetch maks tiap
+    /// PORTAL_STATUS_FETCH_SECS untuk sisa voucher, atau
+    /// saat probe tidak dikenali. Semua log kode tersamar
+    /// penuh.
+    fn check_portal(&mut self) {
+        if !self.portal.enabled {
+            return;
+        }
+        if let Some(last) = self.portal.last_check {
+            if last.elapsed() < Duration::from_secs(PORTAL_CHECK_SECS) {
+                return;
+            }
+        }
+        self.portal.last_check = Some(std::time::Instant::now());
+        let login_url = match parse_portal_url(&self.portal.login_url) {
+            Ok(url) => url,
+            Err(e) => {
+                if !self.portal.error_logged {
+                    self.portal.error_logged = true;
+                    self.log(&format!("portal voucher: URL login tidak valid: {e}"));
+                }
+                return;
+            }
+        };
+        let (response, _final_url, _cookies) = match self.portal_get(&login_url) {
+            Ok(result) => result,
+            Err(e) => {
+                if !self.portal.error_logged {
+                    self.portal.error_logged = true;
+                    self.log(&format!(
+                        "portal voucher: probe login {} gagal: {e}",
+                        self.portal.login_url
+                    ));
+                }
+                return;
+            }
+        };
+        self.portal.error_logged = false;
+        let status = parse_status(&response.body);
+        let was_state = self.portal.state;
+        match status {
+            PortalStatus::LoggedIn { .. } => {
+                self.handle_portal_status(status, &response.body, false);
+                // Sisa voucher disegarkan jarang-jarang saja.
+                let stale = self
+                    .portal
+                    .last_status_fetch
+                    .map(|t| {
+                        t.elapsed()
+                            >= Duration::from_secs(PORTAL_STATUS_FETCH_SECS)
+                    })
+                    .unwrap_or(true);
+                if stale || was_state != Some(PortalState::LoggedIn) {
+                    self.fetch_portal_status_full();
+                }
+            }
+            PortalStatus::LoggedOut => {
+                self.handle_portal_status(status, &response.body, false);
+            }
+            PortalStatus::Unknown => {
+                // Probe tidak dikenali (template portal lain):
+                // fetch status penuh sebagai penentu, tetap
+                // di-throttle supaya halaman berkode tidak
+                // diambil tiap probe.
+                let stale = self
+                    .portal
+                    .last_status_fetch
+                    .map(|t| {
+                        t.elapsed()
+                            >= Duration::from_secs(PORTAL_STATUS_FETCH_SECS)
+                    })
+                    .unwrap_or(true);
+                if stale {
+                    self.fetch_portal_status_full();
+                } else {
+                    self.handle_portal_status(status, &response.body, false);
+                }
             }
         }
     }
@@ -1871,6 +2138,22 @@ impl Service {
     /// status sesudah POST, bukan percaya respons POST saja.
     fn try_portal_login(&mut self, status_body: &str) {
         if !self.portal.auto_login || self.portal.code_dpapi.is_empty() {
+            return;
+        }
+        // Fail-closed ACL: folder data tidak terkunci =
+        // blob DPAPI tidak dibuka sama sekali.
+        if !self.portal.acl_locked {
+            if !self.portal.error_logged {
+                self.portal.error_logged = true;
+                self.log(
+                    "portal voucher: login otomatis dimatikan, ACL folder data gagal dikunci (fail-closed)",
+                );
+            }
+            return;
+        }
+        // Batas retry: 10 kegagalan beruntun = berhenti
+        // sampai sesi aktif terbaca / setting berubah.
+        if self.portal.failed_attempts >= LOGIN_MAX_FAILED_ATTEMPTS {
             return;
         }
         if let Some(next) = self.portal.next_login_at {
@@ -1926,6 +2209,18 @@ impl Service {
                 }
             }
         }
+        // Target POST terkunci satu origin dengan URL login
+        // config: redirect halaman login ke origin lain
+        // tidak boleh menerima kode voucher.
+        if !post_url.same_origin(&login_url) {
+            self.log(&format!(
+                "portal voucher: target POST {} beda origin dari URL login {}, ditolak",
+                post_url.authority(),
+                login_url.authority()
+            ));
+            self.portal_login_failed();
+            return;
+        }
         self.log(&format!(
             "portal voucher: mencoba login otomatis kode {} ({})",
             mask_code(&code),
@@ -1940,45 +2235,34 @@ impl Service {
             self.portal_login_failed();
             return;
         }
-        // Verifikasi dari halaman status.
-        let status_url = match parse_portal_url(&self.portal.status_url) {
-            Ok(url) => url,
-            Err(_) => return,
-        };
-        match self.portal_get(&status_url) {
+        // Verifikasi lewat probe halaman login (tanpa kode);
+        // fetch status penuh sekali sesudah berhasil hanya
+        // untuk sisa voucher.
+        match self.portal_get(&login_url) {
             Ok((page, _, _)) => match parse_status(&page.body) {
-                PortalStatus::LoggedIn {
-                    username,
-                    remaining_secs,
-                } => {
-                    self.log(&format!(
-                        "portal voucher: login otomatis BERHASIL, sesi aktif{}",
-                        username
-                            .as_deref()
-                            .map(|u| format!(" (Hi, {})", mask_code(u)))
-                            .unwrap_or_default()
-                    ));
+                PortalStatus::LoggedIn { .. } => {
+                    self.log(
+                        "portal voucher: login otomatis BERHASIL, sesi aktif",
+                    );
                     self.portal.state = Some(PortalState::LoggedIn);
-                    self.portal.remaining_secs = remaining_secs;
-                    self.portal.remaining_at =
-                        remaining_secs.map(|_| std::time::Instant::now());
                     self.portal.failed_attempts = 0;
                     self.portal.next_login_at = None;
                     self.portal.login_failed_notified = false;
                     self.info =
                         Some("Sesi voucher login otomatis berhasil.".to_string());
                     self.portal_notify(UpstreamNotification::PortalRecovered);
+                    self.fetch_portal_status_full();
                 }
                 _ => {
                     self.log(
-                        "portal voucher: login otomatis belum berhasil, status masih logout/tidak dikenali",
+                        "portal voucher: login otomatis belum berhasil, sesi masih logout/tidak dikenali",
                     );
                     self.portal_login_failed();
                 }
             },
             Err(e) => {
                 self.log(&format!(
-                    "portal voucher: verifikasi status sesudah login gagal: {e}"
+                    "portal voucher: verifikasi sesudah login gagal: {e}"
                 ));
                 self.portal_login_failed();
             }
@@ -1991,10 +2275,17 @@ impl Service {
         self.portal.next_login_at = Some(
             std::time::Instant::now() + Duration::from_secs(backoff),
         );
-        self.log(&format!(
-            "portal voucher: percobaan login gagal ke-{}, dicoba lagi dalam {backoff} detik",
-            self.portal.failed_attempts
-        ));
+        if self.portal.failed_attempts >= LOGIN_MAX_FAILED_ATTEMPTS {
+            self.log(&format!(
+                "portal voucher: percobaan login gagal ke-{}; batas {} tercapai, login otomatis berhenti sampai sesi aktif/setting berubah",
+                self.portal.failed_attempts, LOGIN_MAX_FAILED_ATTEMPTS
+            ));
+        } else {
+            self.log(&format!(
+                "portal voucher: percobaan login gagal ke-{}, dicoba lagi dalam {backoff} detik",
+                self.portal.failed_attempts
+            ));
+        }
         if !self.portal.login_failed_notified {
             self.portal.login_failed_notified = true;
             self.portal_notify(UpstreamNotification::PortalLoginFailed);
@@ -2110,6 +2401,23 @@ impl Service {
             }
         }
         if self.mode == Mode::Router {
+            // Penegakan berkala DHCP tunggal: ICS yang
+            // dinyalakan lagi di luar app (MyPublicWiFi/ncpa)
+            // selagi Router jalan dimatikan lagi, allocator
+            // 137.x tidak boleh menjawab berdampingan.
+            if self.running {
+                if let Some(state) = self.persisted.clone() {
+                    if let (Some(up), Some(hot)) =
+                        (state.upstream_idx, state.hotspot_idx)
+                    {
+                        if let Err(e) = self.disable_conflicting_ics(up, hot) {
+                            self.log(&format!(
+                                "cek berkala: matikan ICS konflik gagal: {e}"
+                            ));
+                        }
+                    }
+                }
+            }
             if self.running && !hotspot_active {
                 if !self.hotspot_down {
                     self.log(
@@ -2914,6 +3222,47 @@ impl Service {
                         blacklisted: false, paused: false,
                         night_schedule: None, schedule_active: false,
                     });
+                }
+            }
+        }
+        // Verifikasi komunikasi klien: klien di tabel wajib
+        // satu subnet dengan gateway (lease DHCP kita).
+        // Entri ARP interface hotspot di subnet asing (lease
+        // server lain, mis. ICS 137.x) ditampilkan apa adanya
+        // + dipaksa renew (FORCERENEW throttle 60 detik/MAC);
+        // REQUEST IP asingnya di-NAK lalu DISCOVER ke pool kita.
+        if self.router.is_some() && hotspot_state == Some(2) {
+            if let (Some(idx), Some(router)) = (
+                self.persisted.as_ref().and_then(|s| s.hotspot_idx),
+                self.router.as_ref(),
+            ) {
+                if let Some(subnet) = Ipv4Subnet::new(router.gateway(), 24) {
+                    match arp_foreign_clients(idx, subnet) {
+                        Ok(foreign) => {
+                            let now = std::time::Instant::now();
+                            for f in foreign {
+                                let due = self
+                                    .foreign_force_last
+                                    .get(&f.mac)
+                                    .map(|t| now.duration_since(*t).as_secs() >= 60)
+                                    .unwrap_or(true);
+                                if due {
+                                    self.log(&format!(
+                                        "klien subnet asing {} IP {} di interface hotspot; paksa renew lease ke DHCP app",
+                                        format_mac(f.mac), f.ip
+                                    ));
+                                    router.force_renew(f.mac, f.ip);
+                                    self.foreign_force_last.insert(f.mac, now);
+                                }
+                                if !clients.iter().any(|c| c.mac == f.mac) {
+                                    clients.push(f);
+                                }
+                            }
+                        }
+                        Err(e) => self.log(&format!(
+                            "refresh: cek klien subnet asing gagal: {e}"
+                        )),
+                    }
                 }
             }
         }

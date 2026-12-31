@@ -4,7 +4,7 @@
 use crate::core::config::{BandwidthLimit, DnsMode, RouterNet};
 use crate::core::hotspot::WinError;
 use crate::core::router::{
-    addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, NatOutcome, GATEWAY,
+    addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_forcerenew, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, NatOutcome, GATEWAY,
     NatCounters,
 };
 use std::ffi::CString;
@@ -546,6 +546,34 @@ impl RouterRuntime {
                 .unwrap_or((0, 0));
             (mac, ip, name, up, down)
         }).collect()
+    }
+
+    pub fn gateway(&self) -> Ipv4Addr { self.gateway }
+
+    /// Paksa klien subnet asing memperbarui lease:
+    /// DHCPFORCERENEW broadcast keluar interface hotspot
+    /// (socket UDP 67 SO_REUSEADDR sesaat, sumber gateway).
+    /// Klien yang menghormatinya renew; REQUEST IP asingnya
+    /// di-NAK server DHCP kita lalu DISCOVER ke pool kita.
+    pub fn force_renew(&self, mac: [u8; 6], client_ip: Ipv4Addr) {
+        let pkt = dhcp_forcerenew(mac, client_ip, self.gateway);
+        let result = bind_udp(67)
+            .map_err(|e| e.raw_os_error().unwrap_or(0))
+            .and_then(|sock| {
+                let _ = sock.set_broadcast(true);
+                enable_pktinfo(&sock)?;
+                send_on_interface(&sock, &pkt, self.hotspot_idx, self.gateway)
+            });
+        match result {
+            Ok(sent) => (self.log)(format!(
+                "DHCP FORCERENEW ke klien subnet asing {} ({client_ip}) via ifIdx={} ({sent} byte)",
+                crate::core::clients::format_mac(mac), self.hotspot_idx
+            )),
+            Err(e) => (self.log)(format!(
+                "DHCP FORCERENEW ke {} ({client_ip}) GAGAL kode {e}",
+                crate::core::clients::format_mac(mac)
+            )),
+        }
     }
 
     /// Terapkan blacklist MAC: DHCP menolak lease, NAT mendrop

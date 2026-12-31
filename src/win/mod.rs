@@ -30,7 +30,7 @@ pub mod scm;
 // dipakai CLI sehingga warning unused dimatikan di sini saja.
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use adapters::{adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, hosted_adapter_index, list_adapters};
+pub use adapters::{adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, arp_foreign_clients, hosted_adapter_index, list_adapters};
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use admin::{is_admin, restart_as_admin, restart_as_admin_with_extra_arg};

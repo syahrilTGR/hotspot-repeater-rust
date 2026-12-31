@@ -3,17 +3,22 @@
 //! Router; CLI mengirim satu perintah dan menunggu balasan,
 //! bukan membuat runtime kedua di prosesnya sendiri.
 //!
-//! Keamanan: pipe dibuat proses Administrator dengan DACL
-//! bawaan Windows (SYSTEM/Administrators/pemilik full, Everyone
-//! hanya read) dan client wajib menulis, jadi proses non-admin
-//! tidak bisa memerintah start/stop/quit. Manifest
+//! Keamanan: DACL pipe eksplisit SYSTEM + Administrators
+//! saja (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`), bukan DACL
+//! bawaan yang memberi Everyone read. Proses non-admin
+//! tidak bisa membuka pipe sama sekali, apalagi memerintah
+//! start/stop/quit atau membaca snapshot config. Manifest
 //! requireAdministrator membuat CLI resmi selalu ter-elevasi.
 
 use crate::core::control::{ControlRequest, ControlResponse, PIPE_NAME};
 use crate::core::hotspot::WinError;
 use std::sync::Arc;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -164,8 +169,42 @@ pub fn spawn_control_server(
     Ok(())
 }
 
+/// Security descriptor DACL pipe: SYSTEM + Administrators
+/// full, tidak ada ACE lain (Everyone tidak dapat apa-apa).
+/// Gagal membuat descriptor = gagal membuat pipe
+/// (fail-closed, bukan fallback DACL bawaan).
+fn pipe_security_attributes() -> Result<(SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR), WinError> {
+    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|e| {
+        WinError::new(
+            "pipe kontrol DACL",
+            e.code().0 as u32,
+            format!("security descriptor pipe gagal dibuat: {e}"),
+        )
+    })?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
+    Ok((attrs, descriptor))
+}
+
 fn create_pipe_instance(first: bool) -> Result<HANDLE, WinError> {
     let path = pipe_path_wide();
+    let (attrs, descriptor) = pipe_security_attributes()?;
     let mut open_mode = PIPE_ACCESS_DUPLEX;
     if first {
         // Instance pertama wajib benar-benar pertama: pipe yang
@@ -182,9 +221,14 @@ fn create_pipe_instance(first: bool) -> Result<HANDLE, WinError> {
             8192,
             8192,
             0,
-            None,
+            Some(&attrs),
         )
     };
+    // Descriptor hanya dibutuhkan saat CreateNamedPipeW;
+    // DACL sudah menempel di objek pipe.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
     if handle.is_invalid() {
         let code = unsafe { GetLastError().0 };
         return Err(WinError::new(

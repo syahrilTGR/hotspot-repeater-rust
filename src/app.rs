@@ -29,7 +29,7 @@ use crate::service::{Service, Snapshot};
 use crate::core::usage::{LocalDate, UsageStore};
 use crate::core::watchdog::UpstreamNotification;
 use crate::win::{
-    acquire_single_instance_retry, decrypt_voucher_code, encrypt_voucher_code,
+    acquire_single_instance_retry, encrypt_voucher_code,
     focus_existing_window, is_admin, local_date,
     local_timestamp, restart_as_admin_with_extra_arg, show_error_message_box,
     spawn_tray, TrayEvent, TrayHandle,
@@ -999,15 +999,12 @@ struct App {
     /// Pantau + login otomatis portal voucher MikroTik.
     portal_monitor_enabled: bool,
     portal_auto_login_enabled: bool,
-    /// Kode voucher plaintext hanya di memori GUI; yang
-    /// disimpan config adalah blob DPAPI di bawah.
+    /// Ketikan kode voucher BARU di field Pengaturan.
+    /// Kode tersimpan TIDAK pernah dibuka/diprefill ke GUI
+    /// (plaintext tidak hidup di proses GUI); field kosong
+    /// saat Simpan = blob tersimpan dipertahankan.
     voucher_code: String,
     voucher_code_dpapi: String,
-    /// Kode plaintext terakhir yang sudah terenkripsi ke
-    /// blob: save berulang tanpa perubahan tidak mengenkripsi
-    /// ulang (blob DPAPI berubah tiap enkripsi, config ikut
-    /// berubah dan backup berputar sia-sia).
-    voucher_code_saved: String,
     portal_status_url: String,
     portal_login_url: String,
     night_schedules: Vec<NightSchedule>,
@@ -1143,17 +1140,9 @@ impl App {
             String::new()
         };
         let dns_applied = (dns_mode, cfg.router_net_for_runtime().dns);
-        // Kode voucher dibuka DPAPI untuk field Pengaturan.
-        // Gagal buka (blob dari mesin lain/rusak): field kosong
-        // dan blob lama dipertahankan apa adanya selama user
-        // tidak mengisi kode baru (voucher_code_saved kosong
-        // sama dengan field, jadi save tidak menimpanya).
-        let (voucher_code, voucher_error) =
-            match decrypt_voucher_code(&cfg.voucher_code_dpapi) {
-                Ok(code) => (code, None),
-                Err(e) => (String::new(), Some(e.to_string())),
-            };
-        let config_error = config_error.or(voucher_error);
+        // Kode voucher tersimpan tidak dibuka di GUI sama
+        // sekali: field mulai kosong, kosong = tetap.
+        let voucher_code = String::new();
         Self {
             // Service memiliki auto-start boot; GUI klien yang
             // dibuka task logon tidak menyalakan hotspot sendiri
@@ -1180,7 +1169,6 @@ impl App {
             ttl_normalize: cfg.ttl_normalize,
             portal_monitor_enabled: cfg.portal_monitor_enabled,
             portal_auto_login_enabled: cfg.portal_auto_login_enabled,
-            voucher_code_saved: voucher_code.clone(),
             voucher_code,
             voucher_code_dpapi: cfg.voucher_code_dpapi,
             portal_status_url: cfg.portal_status_url,
@@ -1636,15 +1624,19 @@ impl App {
             self.local_error = Some(format!("Setting jaringan tidak valid: {e}"));
             return;
         }
-        // Kode voucher berubah: enkripsi DPAPI dulu, plaintext
-        // tidak pernah masuk config.json. Gagal enkripsi =
-        // save batal terlihat, bukan fallback plaintext.
-        if self.voucher_code.trim() != self.voucher_code_saved {
+        // Kode voucher baru diketik: enkripsi DPAPI dulu,
+        // plaintext tidak pernah masuk config.json. Field
+        // kosong = blob tersimpan dipertahankan (kode lama
+        // tidak pernah diprefill untuk dibandingkan). Gagal
+        // enkripsi = save batal terlihat, bukan plaintext.
+        if !self.voucher_code.trim().is_empty() {
             match encrypt_voucher_code(&self.voucher_code) {
                 Ok(blob) => {
                     self.voucher_code_dpapi = blob;
-                    self.voucher_code_saved =
-                        self.voucher_code.trim().to_string();
+                    self.voucher_code.clear();
+                    if self.controls_created {
+                        set_text(self.controls.portal_code, "");
+                    }
                 }
                 Err(e) => {
                     self.local_error = Some(format!(

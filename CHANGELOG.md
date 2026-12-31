@@ -4,6 +4,22 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.3.0] - 2026-12-31
+
+- Mode Router kini server DHCP tunggal: Start mematikan sharing ICS
+  Windows yang konflik dan menghentikan allocator SharedAccess basi
+  yang tetap menjawab di 192.168.137.1 (klien bisa nyasar ke 137.x).
+  Klien subnet asing tampil di tabel dan dipaksa renew
+  (DHCP FORCERENEW) kembali ke pool hotspot.
+- Pengerasan keamanan portal: probe halaman login murah tiap 60
+  detik, halaman status berkode diambil maks tiap 10 menit,
+  redirect/POST terkunci origin config, host portal di-pin ke
+  gateway/DNS upstream (localhost/link-local diblokir), DACL pipe
+  hanya SYSTEM+Administrators, validasi portal di service, login
+  otomatis DPAPI fail-closed bila ACL folder data gagal dikunci, GUI
+  tidak pernah memprefill kode voucher, login otomatis berhenti
+  sesudah 10 kegagalan, kode voucher tidak pernah masuk log.
+
 ## [0.2.5] - 2026-12-31
 
 ### Diubah

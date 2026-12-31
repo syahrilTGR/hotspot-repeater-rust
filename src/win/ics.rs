@@ -971,6 +971,48 @@ fn wait_service_state(
     }
 }
 
+/// Stop service SharedAccess (allocator DHCP ICS) dan
+/// verifikasi Stopped. Dipakai Mode Router sesudah sharing
+/// dimatikan: socket allocator 192.168.137.1:67 terbukti
+/// tetap bind di svchost walau SharingEnabled sudah false
+/// (31 Des 2026), jadi DisableSharing saja tidak cukup
+/// membuat DHCP app satu-satunya yang menjawab. `Ok(true)`
+/// bila service tadi jalan dan kini berhenti, `Ok(false)`
+/// bila memang sudah berhenti. EnableSharing mode ICS
+/// menyalakan service ini lagi lewat COM.
+fn stop_shared_access_service() -> Result<bool, WinError> {
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+    let scm = ServiceHandle(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(|e| service_err("OpenSCManagerW", &e))?,
+    );
+    let name_w = wide("SharedAccess");
+    let service = ServiceHandle(
+        unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR(name_w.as_ptr()),
+                SERVICE_QUERY_STATUS | SERVICE_STOP,
+            )
+        }
+        .map_err(|e| service_err("OpenServiceW(SharedAccess)", &e))?,
+    );
+    let before = query_service_status(&service)?;
+    if before.dwCurrentState == SERVICE_STOPPED {
+        return Ok(false);
+    }
+    if before.dwCurrentState == SERVICE_START_PENDING {
+        wait_service_state(&service, SERVICE_RUNNING.0, "Running", WAIT_TIMEOUT)?;
+    }
+    if before.dwCurrentState != SERVICE_STOP_PENDING {
+        let mut status = SERVICE_STATUS::default();
+        unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) }
+            .map_err(|e| service_err("ControlService(SharedAccess, STOP)", &e))?;
+    }
+    wait_service_state(&service, SERVICE_STOPPED.0, "Stopped", WAIT_TIMEOUT)?;
+    Ok(true)
+}
+
 /// Restart service SharedAccess lewat SCM dan verifikasi Running
 /// (PID baru dicatat). Hanya dipanggil di jalur recovery
 /// 0x80040201, tidak pernah di jalur sukses. Service yang sudah
@@ -1383,6 +1425,14 @@ impl WinIcs {
                 Some(e) => Err(e),
             }
         })
+    }
+    /// Stop SharedAccess bila pemanggil sudah memastikan
+    /// tidak ada sharing aktif: membunuh socket allocator
+    /// DHCP ICS basi (137.1:67) yang tetap bind sesudah
+    /// DisableSharing.
+    pub fn stop_shared_access(&mut self) -> Result<bool, WinError> {
+        self.reap_pending_attempt();
+        stop_shared_access_service()
     }
 }
 

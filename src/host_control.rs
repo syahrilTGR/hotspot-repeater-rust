@@ -90,6 +90,11 @@ pub fn run_control(
             summary_reply(service)
         }
         ControlRequest::StartConfig(cfg) => {
+            if let Err(e) = cfg.validate_portal() {
+                return ControlResponse::err(format!(
+                    "validasi portal gagal: {e}"
+                ));
+            }
             // Config GUI klien disimpan pemilik dulu (ProgramData
             // untuk service) supaya start berikutnya/boot
             // memakai setting yang sama.

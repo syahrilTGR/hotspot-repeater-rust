@@ -202,6 +202,35 @@ impl DhcpServer {
     }
 }
 
+/// Paket DHCPFORCERENEW (RFC 3203, tipe 9) untuk memaksa
+/// klien subnet asing memperbarui lease: ciaddr = IP asing
+/// klien, chaddr = MAC-nya, server identifier = gateway
+/// kita, flag broadcast supaya sampai walau subnet klien
+/// beda dari gateway. Klien yang menghormatinya masuk
+/// RENEWING; REQUEST IP asingnya di-NAK `DhcpServer::handle`
+/// lalu DISCOVER ulang dan dapat lease pool kita. Klien
+/// yang mengabaikan FORCERENEW tanpa autentikasi tetap
+/// ter-NAK saat renew terjadwalnya.
+pub fn dhcp_forcerenew(mac: [u8; 6], client_ip: Ipv4Addr, gateway: Ipv4Addr) -> Vec<u8> {
+    let mut r = vec![0u8; 300];
+    r[0] = 2; r[1] = 1; r[2] = 6;
+    // xid tetap dari MAC+IP: cukup unik per klien untuk log.
+    r[4..8].copy_from_slice(&u32::from(client_ip).to_be_bytes());
+    r[10] = 0x80; // broadcast flag
+    r[12..16].copy_from_slice(&client_ip.octets());
+    r[20..24].copy_from_slice(&gateway.octets());
+    r[28..34].copy_from_slice(&mac);
+    r[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    let mut o = 240;
+    let mut opt = |r: &mut Vec<u8>, c: u8, v: &[u8]| {
+        r[o] = c; r[o + 1] = v.len() as u8;
+        r[o + 2..o + 2 + v.len()].copy_from_slice(v); o += 2 + v.len();
+    };
+    opt(&mut r, 53, &[9]);
+    opt(&mut r, 54, &gateway.octets());
+    r[o] = 255; r.truncate(o + 1); r
+}
+
 /// Tipe pesan DHCP (opsi 53) untuk log lapangan.
 pub fn dhcp_msg_type(pkt:&[u8])->Option<u8>{
     if pkt.len()<240 || &pkt[236..240]!=&[99,130,83,99] { return None; }
@@ -210,7 +239,7 @@ pub fn dhcp_msg_type(pkt:&[u8])->Option<u8>{
         let l=*pkt.get(i+1)? as usize; if c==53 && l>=1 {return Some(*pkt.get(i+2)?);} i+=2+l; }
     None
 }
-pub fn dhcp_msg_name(t:u8)->&'static str{match t{1=>"DISCOVER",2=>"OFFER",3=>"REQUEST",4=>"DECLINE",5=>"ACK",6=>"NAK",7=>"RELEASE",8=>"INFORM",_=>"LAIN"}}
+pub fn dhcp_msg_name(t:u8)->&'static str{match t{1=>"DISCOVER",2=>"OFFER",3=>"REQUEST",4=>"DECLINE",5=>"ACK",6=>"NAK",7=>"RELEASE",8=>"INFORM",9=>"FORCERENEW",_=>"LAIN"}}
 
 /// Kode WinSock kirim DHCP yang layak dicoba ulang sebentar:
 /// 10049 WSAEADDRNOTAVAIL (alamat sumber gateway belum terpasang/
@@ -559,6 +588,14 @@ impl Nat {
  fn dhcp(t:u8)->Vec<u8>{let mut p=vec![0u8;300];p[0]=1;p[28..34].copy_from_slice(&[1,2,3,4,5,6]);p[236..240].copy_from_slice(&[99,130,83,99]);p[240]=53;p[241]=1;p[242]=t;p[243]=255;p}
  #[test]fn dhcp_offer_ack(){let mut s=DhcpServer::default();let o=s.handle(&dhcp(1)).unwrap();assert_eq!(o[16..20],[192,168,50,100]);let a=s.handle(&dhcp(3)).unwrap();assert!(a.windows(3).any(|w|w==[53,1,5]));}
  #[test]fn dhcp_msg_type_log(){assert_eq!(dhcp_msg_type(&dhcp(1)),Some(1));assert_eq!(dhcp_msg_name(3),"REQUEST");}
+
+ #[test]fn forcerenew_packet_shape(){
+  let p=dhcp_forcerenew([0xAA,0xBB,0xCC,0xDD,0xEE,1],Ipv4Addr::new(192,168,137,50),GATEWAY);
+  assert_eq!(dhcp_msg_type(&p),Some(9));
+  assert_eq!(&p[12..16],&[192,168,137,50]);
+  assert_eq!(&p[28..34],&[0xAA,0xBB,0xCC,0xDD,0xEE,1]);
+  assert_eq!(p[10],0x80);
+ }
  #[test]fn dhcp_send_retryable_codes(){
    // 10049: gateway belum terpasang saat orphan recovery.
    for c in [10049,10050,10051,10065] { assert!(dhcp_send_retryable(c),"{c}"); }

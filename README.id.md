@@ -88,20 +88,30 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
 - **Anti-sleep + WLAN power saving mati** selama hotspot aktif
   (keduanya opsional).
 - **Pantau portal voucher + login otomatis (MikroTik)** — service
-  mengecek halaman status portal tiap 60 detik (URL status dan
-  login diisi di Pengaturan; kedua field kosong secara default). Logout terdeteksi dari halaman status, dinotifikasi ke tray,
+  mem-probe halaman login portal tiap 60 detik (URL status dan login
+  diisi di Pengaturan; kedua field kosong secara default dan wajib
+  satu origin). Logout terdeteksi dari probe, dinotifikasi ke tray,
   dan — bila toggle **Login otomatis** yang terpisah nyala — login
   ulang otomatis (username = password = kode voucher, CHAP MD5 bila
-  portal mengirim challenge, diverifikasi ke halaman status, retry
-  dengan backoff). Baris status utama juga menampilkan sisa waktu
-  voucher dari halaman status (`SisaWaktu` / session-time-left),
-  dihitung mundur antar cek. Kode voucher disimpan terenkripsi DPAPI
-  (machine scope), tidak pernah plaintext, dan di log hanya tampil tersamar.
+  portal mengirim challenge, diverifikasi lewat probe, retry dengan
+  backoff, berhenti sesudah 10 kegagalan). Halaman status yang memuat
+  kode hanya diambil maks tiap 10 menit, hanya untuk sisa waktu
+  voucher di baris status utama. Request portal di-pin ke alamat
+  gateway/DNS upstream dan redirect/POST terkunci satu origin. Kode
+  voucher disimpan terenkripsi DPAPI (machine scope), tidak pernah
+  plaintext, tidak diprefill ke GUI, dan tidak pernah masuk log; bila
+  ACL folder data gagal dikunci, login otomatis fail-closed.
 - **Watchdog upstream** — probe gateway/DNS tiap 30 detik, putus
   dinyatakan sesudah ~90 detik, reconnect profil WiFi tersimpan yang
   sama (tidak menyentuh sesi voucher/captive portal), NAT diperbarui
   bila IP upstream berubah, dan reboot sebagai jalan terakhir sesudah
   ~3 menit dengan cooldown anti-loop.
+- **DHCP tunggal di Mode Router** — Start Mode Router mematikan
+  sharing ICS Windows yang konflik (dan menghentikan allocator
+  SharedAccess basi yang tetap menjawab di 192.168.137.1), jadi DHCP
+  app ini satu-satunya yang menjawab. Klien di subnet asing tampil di
+  tabel dan dipaksa memperbarui lease (DHCP FORCERENEW) kembali ke
+  pool hotspot.
 - **Pemulihan otomatis** — radio yatim (Started tanpa runtime) atau
   thread runtime mati dipulihkan Stop+Start bersih; Start/Stop
   terkunci selama pemulihan berjalan.

@@ -2,7 +2,9 @@
 //! hotspot dari tabel ARP (GetIpNetTable).
 
 use super::{is_hosted_virtual_adapter, normalize_guid, win32_err, AdapterInfo};
-use crate::core::clients::{parse_arp_entries, Client, Ipv4Subnet};
+use crate::core::clients::{
+    parse_arp_entries, parse_foreign_arp_entries, Client, Ipv4Subnet,
+};
 use crate::core::hotspot::WinError;
 use std::net::Ipv4Addr;
 use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
@@ -276,6 +278,27 @@ pub fn adapter_ipv4_address(index: u32) -> Result<Option<Ipv4Addr>, WinError> {
 /// Penyaringan/rincian entri invalid ada di
 /// `core::clients::parse_arp_entries` yang teruji di Linux.
 pub fn arp_clients(subnet: Ipv4Subnet) -> Result<Vec<Client>, WinError> {
+    let raw = arp_raw()?;
+    let raw: Vec<(u32, [u8; 6], u32)> = raw
+        .into_iter()
+        .map(|(_, addr, mac, ty)| (addr, mac, ty))
+        .collect();
+    Ok(parse_arp_entries(&raw, subnet))
+}
+
+/// Klien subnet asing di interface hotspot (lease DHCP server
+/// lain, mis. allocator ICS 192.168.137.x): untuk ditampilkan
+/// di tabel + dipaksa renew. Saringan murni di
+/// `core::clients::parse_foreign_arp_entries`.
+pub fn arp_foreign_clients(
+    hotspot_idx: u32,
+    subnet: Ipv4Subnet,
+) -> Result<Vec<Client>, WinError> {
+    Ok(parse_foreign_arp_entries(&arp_raw()?, hotspot_idx, subnet))
+}
+
+/// Baris ARP mentah `(dwIndex, addr host-order, mac, dwType)`.
+fn arp_raw() -> Result<Vec<(u32, u32, [u8; 6], u32)>, WinError> {
     let buf = call_with_growing_buffer("GetIpNetTable", |ptr, size| unsafe {
         GetIpNetTable(ptr.map(|p| p as *mut MIB_IPNETTABLE), size, false)
     })?;
@@ -308,19 +331,24 @@ pub fn arp_clients(subnet: Ipv4Subnet) -> Result<Vec<Client>, WinError> {
     let rows = unsafe {
         std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
     };
-    let raw: Vec<(u32, [u8; 6], u32)> = rows
+    let raw: Vec<(u32, u32, [u8; 6], u32)> = rows
         .iter()
         .map(|r| {
             let mut mac = [0u8; 6];
             let n = (r.dwPhysAddrLen as usize).min(6);
             mac[..n].copy_from_slice(&r.bPhysAddr[..n]);
-            // dwAddr network byte order; kontrak parse_arp_entries
+            // dwAddr network byte order; kontrak parser core
             // meminta host order (u32::from(Ipv4Addr)).
             // dwType: 2 = invalid, 3 = dynamic, 4 = static.
-            (u32::from_be(r.dwAddr), mac, unsafe { r.Anonymous.dwType })
+            (
+                r.dwIndex,
+                u32::from_be(r.dwAddr),
+                mac,
+                unsafe { r.Anonymous.dwType },
+            )
         })
         .collect();
-    Ok(parse_arp_entries(&raw, subnet))
+    Ok(raw)
 }
 
 /// Gateway IPv4 pertama dari rantai FirstGatewayAddress (butuh

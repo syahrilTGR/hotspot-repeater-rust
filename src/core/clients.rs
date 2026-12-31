@@ -171,6 +171,46 @@ pub fn parse_arp_entries(raw: &[(u32, [u8; 6], u32)], subnet: Ipv4Subnet) -> Vec
     clients
 }
 
+/// Klien subnet ASING di interface hotspot: entri ARP pada
+/// `hotspot_idx` yang IP-nya di luar subnet gateway kita
+/// (mis. lease 192.168.137.x dari DHCP allocator ICS Windows
+/// yang masih menjawab berdampingan DHCP app). Klien seperti
+/// ini tidak bisa komunikasi dengan gateway/NAT kita, jadi
+/// pemanggil menampilkannya di tabel + memaksa renew lease
+/// (FORCERENEW; REQUEST IP asingnya lalu di-NAK server kita
+/// dan klien DISCOVER ulang ke pool kita).
+/// Entri `(if_index, addr, mac, arp_type)`; saringan MAC/IP
+/// sama seperti `parse_arp_entries`, dedup per MAC.
+pub fn parse_foreign_arp_entries(
+    raw: &[(u32, u32, [u8; 6], u32)],
+    hotspot_idx: u32,
+    subnet: Ipv4Subnet,
+) -> Vec<Client> {
+    const ARP_TYPE_INVALID: u32 = 2;
+    let mut clients: Vec<Client> = raw
+        .iter()
+        .filter_map(|&(idx, addr, mac, arp_type)| {
+            let ip = Ipv4Addr::from(addr);
+            if idx != hotspot_idx
+                || arp_type == ARP_TYPE_INVALID
+                || subnet.contains(ip)
+                || ip.is_multicast()
+                || ip.is_unspecified()
+                || ip.is_loopback()
+                || mac == [0xFF; 6]
+                || mac == [0; 6]
+                || mac[0] & 0x01 != 0
+            {
+                return None;
+            }
+            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false })
+        })
+        .collect();
+    clients.sort_by_key(|c| c.ip);
+    clients.dedup_by_key(|c| c.mac);
+    clients
+}
+
 /// MAC klien yang belum dikenal (untuk notifikasi tray).
 /// Klien blacklist/pause tanpa IP tidak dihitung klien baru.
 pub fn new_client_macs(
@@ -299,4 +339,20 @@ mod tests {
         let all = Ipv4Subnet::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap();
         assert!(all.contains(Ipv4Addr::new(8, 8, 8, 8)));
     }
+    #[test]
+    fn foreign_arp_clients_only_hotspot_idx_outside_subnet() {
+        let subnet = Ipv4Subnet::new(Ipv4Addr::new(192, 168, 50, 0), 24).unwrap();
+        let raw = vec![
+            (16, ip("192.168.137.50"), MAC_A, DYNAMIC),
+            (16, ip("192.168.50.100"), MAC_B, DYNAMIC),
+            (12, ip("10.10.0.1"), MAC_B, DYNAMIC),
+            (16, ip("192.168.137.51"), MAC_A, DYNAMIC),
+            (16, ip("192.168.137.52"), MAC_B, 2),
+        ];
+        let foreign = parse_foreign_arp_entries(&raw, 16, subnet);
+        assert_eq!(foreign.len(), 1);
+        assert_eq!(foreign[0].ip, Ipv4Addr::new(192, 168, 137, 50));
+        assert_eq!(foreign[0].mac, MAC_A);
+    }
+
 }
