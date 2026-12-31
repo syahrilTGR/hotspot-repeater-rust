@@ -88,6 +88,21 @@ impl NightSchedule {
     }
 }
 
+/// Label editor jam malam: nama perangkat klien target bila
+/// hostname DHCP dikenal, MAC penuh bila tidak. Nama kosong/
+/// hanya spasi dianggap tidak dikenal.
+pub fn schedule_editor_label(
+    base: &str,
+    mac: &str,
+    hostname: Option<&str>,
+) -> String {
+    let name = hostname
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(mac);
+    format!("{} {name}:", base.trim_end_matches(':'))
+}
+
 /// Parse "HH:MM" (jam boleh 1-2 digit, menit tepat 2 digit)
 /// menjadi menit sejak tengah malam. Di luar itu `None`.
 pub fn parse_hhmm(text: &str) -> Option<u16> {
@@ -327,6 +342,30 @@ mod tests {
         assert_eq!(
             out,
             vec![sched(MAC_A, false, "22:00", "06:00")]
+        );
+    }
+
+    #[test]
+    fn editor_label_prefers_hostname_and_falls_back_to_mac() {
+        assert_eq!(
+            schedule_editor_label(
+                "Jam malam:",
+                "AA-BB-CC-DD-CE-EB",
+                Some("Device-1"),
+            ),
+            "Jam malam Device-1:"
+        );
+        assert_eq!(
+            schedule_editor_label("Jam malam:", "AA-BB-CC-DD-CE-EB", None),
+            "Jam malam AA-BB-CC-DD-CE-EB:"
+        );
+        assert_eq!(
+            schedule_editor_label(
+                "Night:",
+                "AA-BB-CC-DD-CE-EB",
+                Some("  "),
+            ),
+            "Night AA-BB-CC-DD-CE-EB:"
         );
     }
 

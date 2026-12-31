@@ -18,7 +18,8 @@ use crate::core::config::{BandwidthLimit, Config, DnsMode, Language, Mode, Route
 use crate::core::control::{ControlRequest, ControlResponse};
 use crate::core::clients::{format_bytes, format_mac, parse_mac};
 use crate::core::schedule::{
-    format_hhmm, parse_hhmm, NightSchedule, DEFAULT_NIGHT_END, DEFAULT_NIGHT_START,
+    format_hhmm, parse_hhmm, schedule_editor_label, NightSchedule, DEFAULT_NIGHT_END,
+    DEFAULT_NIGHT_START,
 };
 use crate::core::i18n::{strings, Strings};
 use crate::core::state::{
@@ -2653,7 +2654,7 @@ impl App {
         // menegakkan (pause NAT); daftar/Hapus tetap bisa di ICS.
         c.schedule_label = self.create_control(
             "STATIC", t.schedule_label, child | SS_NOPREFIX,
-            IDC_SCHEDULE_LABEL, f)?;
+            IDC_SCHEDULE_LABEL, self.font_small)?;
         c.schedule_enabled = self.create_control(
             "BUTTON", t.schedule_enabled,
             child | tab | BS_AUTOCHECKBOX as u32,
@@ -2819,8 +2820,19 @@ impl App {
         move_window(c.pause_btn, x + s(228), row1, s(220), s(28), true);
         let row2 = row1 + s(34);
         let mut sx = x;
-        move_window(c.schedule_label, sx, row2 + s(5), s(120), s(18), true);
-        sx += s(124);
+        // Label memuat nama perangkat/MAC penuh: pakai slack
+        // baris di jendela lebar, menyusut di jendela minimum
+        // supaya kontrol sesudahnya tidak keluar area client.
+        let schedule_label_w = (w - s(370)).clamp(s(120), s(166));
+        move_window(
+            c.schedule_label,
+            sx,
+            row2 + s(5),
+            schedule_label_w,
+            s(18),
+            true,
+        );
+        sx += schedule_label_w + s(4);
         move_window(c.schedule_enabled, sx, row2, s(62), s(28), true);
         sx += s(66);
         move_window(c.schedule_start, sx, row2, s(54), s(28), true);
@@ -3439,13 +3451,20 @@ impl App {
                 self.load_schedule_editor(mac);
             }
         }
-        // Label editor menunjukkan target (2 oktet terakhir
-        // MAC; MAC penuh ada di tabel/daftar).
+        // Label editor menunjukkan nama HP target dari snapshot
+        // (hostname DHCP), fallback MAC penuh bila belum dikenal.
+        // Lookup berdasarkan MAC target, bukan baris tabel yang
+        // sedang terpilih: target bisa berasal dari daftar jadwal.
         let schedule_label = match &self.schedule_target {
             Some(mac) => {
-                let short = mac.rsplit('-').take(2).collect::<Vec<_>>();
-                let short = short.into_iter().rev().collect::<Vec<_>>().join("-");
-                format!("{} {short}:", self.t().schedule_label.trim_end_matches(':'))
+                let hostname = parse_mac(mac).and_then(|target| {
+                    self.snapshot
+                        .clients
+                        .iter()
+                        .find(|client| client.mac == target)
+                        .and_then(|client| client.hostname.as_deref())
+                });
+                schedule_editor_label(self.t().schedule_label, mac, hostname)
             }
             None => self.t().schedule_label.to_string(),
         };
