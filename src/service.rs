@@ -3618,6 +3618,132 @@ impl Service {
         }
     }
 
+    /// JSON status API lokal: snapshot non-menguras (notifikasi
+    /// tray tetap menunggu GUI) + kesehatan terklasifikasi.
+    pub fn api_status_json(&mut self) -> serde_json::Value {
+        let snap = self.snapshot_tick();
+        let persisted_running = self
+            .persisted
+            .as_ref()
+            .map(|s| s.running)
+            .unwrap_or(false);
+        let health = classify_health(
+            snap.hotspot_state == Some(2),
+            snap.runtime_alive,
+            persisted_running,
+        );
+        serde_json::json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "owner": snap.owner,
+            "health": match health {
+                Health::Healthy => "healthy",
+                Health::Stopped => "stopped",
+                Health::HalfBroken => "half_broken",
+            },
+            "running": snap.running,
+            "radio_active": snap.hotspot_state == Some(2),
+            "runtime_alive": snap.runtime_alive,
+            "ssid": snap.active_ssid,
+            "peers": snap.peers,
+            "upstream_name": snap.upstream_name,
+            "upstream_up": snap.upstream_up,
+            "upstream_down": snap.upstream_down,
+            "recovering": snap.recovering,
+            "clients": snap.clients.iter().map(crate::core::api::client_json).collect::<Vec<_>>(),
+            "portal": {
+                "monitor_enabled": snap.portal_monitor_enabled,
+                "logged_in": snap.portal_logged_in,
+                "remaining_secs": snap.portal_remaining_secs,
+            },
+            "last_error": snap.last_error,
+        })
+    }
+
+    pub fn api_clients_json(&mut self) -> serde_json::Value {
+        let snap = self.snapshot_tick();
+        serde_json::json!({
+            "ok": true,
+            "clients": snap.clients.iter().map(crate::core::api::client_json).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn api_usage_json(&mut self, days: i64) -> Result<serde_json::Value, String> {
+        // Flush delta pending dulu supaya angka API segar.
+        let _ = self.snapshot_tick();
+        self.flush_usage("api");
+        let today = local_date();
+        let totals = match &self.usage_store {
+            Some(store) => store.totals_since(today, days)?,
+            None => Vec::new(),
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "days": days,
+            "devices": totals.iter().map(crate::core::api::usage_total_json).collect::<Vec<_>>(),
+        }))
+    }
+
+    pub fn api_history_json(
+        &mut self,
+        days: i64,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let _ = self.snapshot_tick();
+        self.flush_usage("api");
+        let today = local_date();
+        let rows = match &self.usage_store {
+            Some(store) => match (from, to) {
+                (Some(from), Some(to)) => {
+                    let from = LocalDate::parse(from)
+                        .ok_or_else(|| format!("from must be YYYY-MM-DD: {from}"))?;
+                    let to = LocalDate::parse(to)
+                        .ok_or_else(|| format!("to must be YYYY-MM-DD: {to}"))?;
+                    if from > to {
+                        return Err("from must be <= to".into());
+                    }
+                    store.history_range(from, to)?
+                }
+                (None, None) => store.history(today, days)?,
+                _ => return Err("from and to must be given together".into()),
+            },
+            None => Vec::new(),
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "days": days,
+            "rows": rows.iter().map(crate::core::api::history_row_json).collect::<Vec<_>>(),
+        }))
+    }
+
+    pub fn api_config_json(&self) -> Result<serde_json::Value, String> {
+        let cfg = Config::load(&self.paths.config)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "config": crate::core::api::safe_config_json(&cfg),
+        }))
+    }
+
+    /// Mutasi config lewat API: muat config pemilik, ubah satu
+    /// bagian, simpan + terapkan live (jalur yang sama dengan
+    /// tombol Simpan GUI). Persisten lintas restart service.
+    pub fn api_update_config(
+        &mut self,
+        mutate: impl FnOnce(&mut Config),
+    ) -> Result<serde_json::Value, String> {
+        let mut cfg = Config::load(&self.paths.config)
+            .map_err(|e| e.to_string())?;
+        mutate(&mut cfg);
+        self.save_and_apply_config(&cfg)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "config": crate::core::api::safe_config_json(&cfg),
+        }))
+    }
+
     /// Ringkasan status satu blok teks untuk CLI `status`
     /// (lewat pipe kontrol maupun langsung): bukti radio,
     /// runtime, dan state disebut terpisah supaya setengah jadi

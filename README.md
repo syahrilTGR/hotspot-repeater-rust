@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.2.5-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.5.0-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -123,7 +123,12 @@ old hardware with old GPU drivers.
 - **CLI** control via named pipe to the service (or GUI in legacy
   mode): `start`, `stop`, `restart`, `status`, `quit`, `clients`,
   `service install|uninstall|start|stop|restart|status`,
-  `update <new-exe>`, `autostart on|off|status`.
+  `update <new-exe>`, `autostart on|off|status`, `api token`.
+- **Local HTTP API** — the service serves a JSON API on
+  `http://127.0.0.1:47831/api/v1` (localhost only, bearer token) so
+  scripts and agents on the same machine can read status/clients/
+  usage/history and control the hotspot without clicking the GUI.
+  See [Local API](#local-api).
 - **Clear errors and logs** — every stage reports what failed with the
   Windows error code; log rotates at 1 MB.
 
@@ -205,6 +210,7 @@ hotspot-repeater clients
 hotspot-repeater service install|uninstall|start|stop|restart|status
 hotspot-repeater update <new-exe> [--windivert-dir <folder>]
 hotspot-repeater autostart on|off|status
+hotspot-repeater api token|rotate-token|url
 hotspot-repeater --help
 ```
 
@@ -214,6 +220,41 @@ CLI `start`/`stop`/`restart`/`status`/`quit` talk to the runtime owner
 saved config and launches the GUI first if needed; it only reports
 success once the hotspot is proven healthy. Optional
 `--ssid`/`--key`/`--upstream` update the saved config.
+
+### Local API
+
+With the Windows service installed, a JSON HTTP API listens on
+**`http://127.0.0.1:47831/api/v1`** — bound to localhost only, never
+to the hotspot or upstream network. Every endpoint requires a bearer
+token. The token is generated on first service start and stored in
+`%ProgramData%\HotspotRepeater\api-token.txt` (ACL SYSTEM +
+Administrators); print it with `hotspot-repeater api token` from an
+elevated prompt, and rotate it with `api rotate-token` (the old token
+stops working immediately, no restart needed). If the data-folder ACL
+cannot be locked, the API fails closed and does not start.
+
+```powershell
+$token = (hotspot-repeater api token)
+Invoke-RestMethod http://127.0.0.1:47831/api/v1/status -Headers @{Authorization="Bearer $token"}
+```
+
+| Method | Endpoint | Body / query | Returns |
+|---|---|---|---|
+| GET | `/api/v1/status` | — | health, radio/runtime, peers, clients, portal session + voucher time left |
+| GET | `/api/v1/clients` | — | client table (name, IP, MAC, bytes, today, pause/blacklist/limit state) |
+| GET | `/api/v1/usage?days=7` | `days` 1–365 | per-device upload/download totals for the range |
+| GET | `/api/v1/history?days=7` | `days`, or `from`+`to` (`YYYY-MM-DD`) | per-device per-day rows |
+| GET | `/api/v1/config` | — | saved config **without** the hotspot passphrase or voucher code (only `passphrase_set` / `voucher_code_set` booleans) |
+| POST | `/api/v1/start` \| `/stop` \| `/restart` | — | verified result + status |
+| POST | `/api/v1/clients/pause` \| `/clients/resume` | `{"mac":"AA-BB-CC-DD-EE-FF"}` | updated config |
+| POST | `/api/v1/clients/blacklist` | `{"mac":"…","blacklisted":true}` | updated config |
+| POST | `/api/v1/limits/bandwidth` | `{"per_client_kbps":0,"total_kbps":10000,"auto_fair":true}` | updated config |
+| POST | `/api/v1/limits/night` | `{"mac":"…","enabled":true,"start":"22:00","end":"06:00"}` (`"remove":true` deletes) | updated config |
+| POST | `/api/v1/limits/youtube` | `{"mac":"…","enabled":true,"session_minutes":30,"break_minutes":15,"daily_minutes":240}` (`"remove":true` deletes) | updated config |
+
+Mutations persist to the service config and apply live, exactly like
+saving in the GUI. Responses are JSON with `"ok": true/false`;
+errors use HTTP 400/401/404/405/409 with an `"error"` message.
 
 ### Configuration, state, and log files
 
@@ -226,6 +267,7 @@ In `%ProgramData%\HotspotRepeater\` after `service install`
 | `config.json` | SSID, password, upstream, language, mode, network settings, blacklist/pause lists, toggles. **Password is stored in plaintext** — see Security. |
 | `state.json` | Previous ICS sharing indexes to restore on Stop; survives restart/reboot. Do not edit or delete it while the hotspot runs. |
 | `usage.db` | SQLite daily per-device upload/download history (365-day retention). |
+| `api-token.txt` | Bearer token for the [Local API](#local-api). Created by the service, ACL SYSTEM + Administrators. Rotate with `api rotate-token`. |
 | `hotspot.log` | Timestamped log of every start/stop/autostart/retry stage plus error stage/code. Rotates at 1 MB to `hotspot.log.old`. First file to check when something fails. |
 
 ## How it works
@@ -329,6 +371,11 @@ Clients get `192.168.50.100`–`192.168.50.200` by default, gateway
   writable only by administrators if other users share the machine.
 - Blacklist/pause identify clients by MAC address, which can be
   spoofed; treat them as household controls, not security boundaries.
+- The [Local API](#local-api) binds 127.0.0.1 only and requires the
+  bearer token from `api-token.txt`; anyone who can read that file
+  (administrators) can control the hotspot. Rotate the token if it
+  may have leaked. The API never returns the hotspot passphrase or
+  the voucher code.
 
 ## Uninstall
 

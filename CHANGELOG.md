@@ -4,6 +4,20 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-31
+
+### Added
+
+- Local HTTP API for programmatic control: the service serves JSON on
+  `http://127.0.0.1:47831/api/v1` (localhost only, bearer token stored
+  in `api-token.txt` under the ACL-locked data folder, fail-closed if
+  the ACL cannot be locked). Endpoints: `GET status/clients/usage/
+  history/config` (config never exposes the hotspot passphrase or the
+  voucher code) and `POST start/stop/restart`, per-device
+  pause/resume/blacklist, and bandwidth/night-schedule/YouTube limits.
+  Mutations persist and apply live like saving in the GUI. New CLI:
+  `api token|rotate-token|url`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

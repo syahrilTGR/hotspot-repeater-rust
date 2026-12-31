@@ -3,6 +3,7 @@
 //! Satu implementasi supaya semantik start/stop/status/setting
 //! tidak bercabang antara dua pemilik.
 
+use crate::core::api::ApiAction;
 use crate::core::config::Config;
 use crate::core::control::{ControlRequest, ControlResponse, Health};
 use crate::core::service_mode::RuntimeOwner;
@@ -199,4 +200,113 @@ fn reply(
 fn summary_reply(service: &mut Service) -> ControlResponse {
     let (_, summary) = service.status_summary();
     ControlResponse::ok(summary)
+}
+
+/// Eksekusi satu aksi API lokal di thread pemilik runtime.
+/// Mengembalikan (status HTTP, JSON). Start/stop/restart
+/// memakai `run_control` yang sama dengan pipe/GUI; mutasi
+/// per-device mengubah config pemilik lalu simpan+terapkan
+/// live, jadi persisten dan terlihat GUI.
+pub fn run_api(
+    service: &mut Service,
+    action: ApiAction,
+    preserve_radio_on_exit: &AtomicBool,
+) -> (u16, serde_json::Value) {
+    fn from_result(
+        result: Result<serde_json::Value, String>,
+    ) -> (u16, serde_json::Value) {
+        match result {
+            Ok(value) => (200, value),
+            Err(e) => (400, serde_json::json!({ "ok": false, "error": e })),
+        }
+    }
+    fn upsert_mac(list: &mut Vec<String>, mac: &str, present: bool) {
+        list.retain(|m| !m.eq_ignore_ascii_case(mac));
+        if present {
+            list.push(mac.to_string());
+        }
+    }
+    match action {
+        ApiAction::Status => (200, service.api_status_json()),
+        ApiAction::Clients => (200, service.api_clients_json()),
+        ApiAction::Usage { days } => from_result(service.api_usage_json(days)),
+        ApiAction::History { days, from, to } => from_result(
+            service.api_history_json(days, from.as_deref(), to.as_deref()),
+        ),
+        ApiAction::Config => from_result(service.api_config_json()),
+        ApiAction::Start => control_reply(
+            service,
+            ControlRequest::Start,
+            preserve_radio_on_exit,
+        ),
+        ApiAction::Stop => control_reply(
+            service,
+            ControlRequest::Stop,
+            preserve_radio_on_exit,
+        ),
+        ApiAction::Restart => control_reply(
+            service,
+            ControlRequest::Restart,
+            preserve_radio_on_exit,
+        ),
+        ApiAction::Pause { mac } => from_result(
+            service.api_update_config(|cfg| upsert_mac(&mut cfg.paused, &mac, true)),
+        ),
+        ApiAction::Resume { mac } => from_result(
+            service.api_update_config(|cfg| upsert_mac(&mut cfg.paused, &mac, false)),
+        ),
+        ApiAction::Blacklist { mac, blacklisted } => from_result(
+            service.api_update_config(|cfg| {
+                upsert_mac(&mut cfg.blacklist, &mac, blacklisted)
+            }),
+        ),
+        ApiAction::Bandwidth(limit) => from_result(
+            service.api_update_config(|cfg| {
+                cfg.bandwidth_per_client_kbps = limit.per_client_kbps;
+                cfg.bandwidth_total_kbps = limit.total_kbps;
+                cfg.bandwidth_auto_fair = limit.auto_fair;
+            }),
+        ),
+        ApiAction::Night { schedule, remove } => from_result(
+            service.api_update_config(|cfg| {
+                cfg.night_schedules
+                    .retain(|s| !s.mac.eq_ignore_ascii_case(&schedule.mac));
+                if !remove {
+                    cfg.night_schedules.push(schedule);
+                }
+            }),
+        ),
+        ApiAction::Youtube { limit, remove } => from_result(
+            service.api_update_config(|cfg| {
+                cfg.youtube_limits
+                    .retain(|l| !l.mac.eq_ignore_ascii_case(&limit.mac));
+                if !remove {
+                    cfg.youtube_limits.push(limit);
+                }
+            }),
+        ),
+    }
+}
+
+fn control_reply(
+    service: &mut Service,
+    request: ControlRequest,
+    preserve_radio_on_exit: &AtomicBool,
+) -> (u16, serde_json::Value) {
+    let response = run_control(service, request, preserve_radio_on_exit);
+    if response.ok {
+        (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "summary": response.body,
+                "status": service.api_status_json(),
+            }),
+        )
+    } else {
+        (
+            409,
+            serde_json::json!({ "ok": false, "error": response.body }),
+        )
+    }
 }

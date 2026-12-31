@@ -2,6 +2,7 @@
 
 // config/clients/hotspot belum dipakai binary (GUI menyusul di task
 // berikutnya); validate sudah dipakai CLI di main.rs.
+pub mod api;
 #[allow(dead_code)]
 pub mod clients;
 #[allow(dead_code)]

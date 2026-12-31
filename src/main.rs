@@ -52,6 +52,8 @@ enum Command {
     /// Proses Windows Service (hanya dijalankan SCM).
     ServiceRun,
     Service(core::service_mode::ServiceAction),
+    /// API HTTP lokal: token / rotate-token / url.
+    Api(core::api::ApiCli),
     /// Deploy swap exe minim jeda lewat service.
     Update {
         source: std::path::PathBuf,
@@ -76,6 +78,7 @@ fn usage() -> &'static str {
      \x20 hotspot-repeater autostart on|off|status\n\
      \x20 hotspot-repeater service install|uninstall|start|stop|restart|status\n\
      \x20 hotspot-repeater update <exe-baru> [--windivert-dir <folder>]\n\
+     \x20 hotspot-repeater api token|rotate-token|url\n\
      \n\
      Service (disarankan): `service install` memigrasi config ke\n\
      %ProgramData%\\HotspotRepeater, memasang service AUTO\n\
@@ -135,6 +138,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 "service butuh aksi: install|uninstall|start|stop|restart|status"
                     .into(),
             ),
+        },
+        Some("api") => match it.next().map(|s| s.as_str()) {
+            Some(action) => core::api::ApiCli::parse(action)
+                .map(Command::Api)
+                .ok_or_else(|| {
+                    format!("api: aksi tidak dikenal: {action} (token|rotate-token|url)")
+                }),
+            None => Err("api butuh aksi: token|rotate-token|url".into()),
         },
         Some("update") => {
             let source = it
@@ -320,6 +331,7 @@ mod cli {
             Command::Service(action) => {
                 crate::cli_service::service_action(action)
             }
+            Command::Api(action) => api(action).map(|()| 0),
             Command::Update { source, windivert_dir } => {
                 crate::cli_service::update(&source, windivert_dir.as_deref())
                     .map(|()| 0)
@@ -641,6 +653,62 @@ mod cli {
                 if let Some(info) = service.snapshot().info {
                     println!("{info}");
                 }
+                Ok(())
+            }
+        }
+    }
+
+    fn api(action: crate::core::api::ApiCli) -> Result<(), WinError> {
+        use crate::core::api::{API_PORT, API_TOKEN_FILE};
+        let paths = effective_paths();
+        let token_path = paths.dir.join(API_TOKEN_FILE);
+        match action {
+            crate::core::api::ApiCli::Url => {
+                println!("http://127.0.0.1:{API_PORT}/api/v1");
+                Ok(())
+            }
+            crate::core::api::ApiCli::Token => {
+                let token = std::fs::read_to_string(&token_path).map_err(|e| {
+                    WinError::new(
+                        "api token",
+                        0,
+                        format!(
+                            "token belum ada di {} ({e}); token dibuat service saat start, jalankan `service install`/`service start` dulu",
+                            token_path.display()
+                        ),
+                    )
+                })?;
+                println!("{}", token.trim());
+                Ok(())
+            }
+            crate::core::api::ApiCli::RotateToken => {
+                let mut bytes = [0u8; 32];
+                let status = unsafe {
+                    windows::Win32::Security::Cryptography::BCryptGenRandom(
+                        None,
+                        &mut bytes,
+                        windows::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                    )
+                };
+                if status.is_err() {
+                    return Err(WinError::new("api rotate-token", 0, "BCryptGenRandom gagal"));
+                }
+                let token: String =
+                    bytes.iter().map(|b| format!("{b:02x}")).collect();
+                std::fs::create_dir_all(&paths.dir).map_err(|e| {
+                    WinError::new("api rotate-token", 0, e.to_string())
+                })?;
+                // Tulis atomik-ish: file sementara lalu rename,
+                // server membaca token tiap request.
+                let tmp = paths.dir.join("api-token.txt.tmp");
+                std::fs::write(&tmp, format!("{token}\n")).map_err(|e| {
+                    WinError::new("api rotate-token", 0, e.to_string())
+                })?;
+                std::fs::rename(&tmp, &token_path).map_err(|e| {
+                    WinError::new("api rotate-token", 0, e.to_string())
+                })?;
+                println!("Token API diganti; token lama langsung tidak berlaku.");
+                println!("{token}");
                 Ok(())
             }
         }

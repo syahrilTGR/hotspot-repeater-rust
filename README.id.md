@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.2.5-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.5.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -215,6 +215,28 @@ runtime (service Windows, atau GUI mode legacy) lewat named pipe
 config tersimpan dan menjalankan GUI dulu bila perlu; sukses hanya
 dilaporkan sesudah hotspot terbukti sehat. Flag opsional
 `--ssid`/`--key`/`--upstream` memperbarui config tersimpan.
+
+### API lokal
+
+Dengan Windows service terpasang, API HTTP JSON mendengarkan di
+**`http://127.0.0.1:47831/api/v1`** — hanya localhost, tidak pernah
+ke jaringan hotspot/upstream. Semua endpoint wajib bearer token.
+Token dibuat saat service pertama start dan tersimpan di
+`%ProgramData%\HotspotRepeater\api-token.txt` (ACL SYSTEM +
+Administrators); tampilkan dengan `hotspot-repeater api token` dari
+prompt elevated, ganti dengan `api rotate-token` (token lama langsung
+tidak berlaku, tanpa restart). Bila ACL folder data gagal dikunci,
+API fail-closed dan tidak start.
+
+Endpoint: `GET /status`, `/clients`, `/usage?days=7`,
+`/history?days=7` (atau `from`+`to`), `/config` (tanpa passphrase
+hotspot dan tanpa kode voucher), serta `POST /start`, `/stop`,
+`/restart`, `/clients/pause`, `/clients/resume`,
+`/clients/blacklist`, `/limits/bandwidth`, `/limits/night`, dan
+`/limits/youtube` (body JSON berisi `mac` untuk kontrol per device;
+`"remove":true` menghapus limit). Mutasi tersimpan ke config service
+dan berlaku live, sama seperti Simpan di GUI. Dokumentasi tabel
+lengkap ada di [README English](README.md#local-api).
 
 ### File konfigurasi, state, dan log
 

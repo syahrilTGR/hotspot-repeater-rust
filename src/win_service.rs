@@ -17,6 +17,10 @@
 //! berikutnya. `service stop` (SCM) selalu mematikan hotspot
 //! bersih kecuali sesudah `prepare-update`.
 
+use crate::core::api::{
+    bearer_authorized, parse_http_request, route, ApiAction, API_PORT,
+    API_TOKEN_FILE,
+};
 use crate::core::config::Config;
 use crate::core::control::{ControlRequest, ControlResponse, Health};
 use crate::core::hotspot::WinError;
@@ -24,7 +28,7 @@ use crate::core::service_mode::{
     icacls_lock_arg_sets, RuntimeOwner, SERVICE_NAME,
 };
 use crate::core::state::{AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS};
-use crate::host_control::run_control;
+use crate::host_control::{run_api, run_control};
 use crate::service::Service;
 use crate::win::{local_timestamp, run_quiet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -115,6 +119,201 @@ unsafe extern "system" fn control_handler(control: u32) {
 
 enum HostMessage {
     Control(ControlRequest, Sender<ControlResponse>),
+    Api(ApiAction, Sender<(u16, serde_json::Value)>),
+}
+
+/// Token API lokal: file di folder data service. Dibuat
+/// sekali (32 byte acak kriptografis, hex) sebelum ACL
+/// folder dikunci supaya ikut terkunci SYSTEM+Administrators.
+/// Token tidak pernah terlog. `api rotate-token` menulis
+/// token baru; server membaca file tiap request jadi rotasi
+/// berlaku tanpa restart service.
+fn ensure_api_token(paths: &AppPaths, logger: &Logger) {
+    let path = paths.dir.join(API_TOKEN_FILE);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if existing.trim().len() >= 32 {
+            return;
+        }
+    }
+    let mut bytes = [0u8; 32];
+    let status = unsafe {
+        windows::Win32::Security::Cryptography::BCryptGenRandom(
+            None,
+            &mut bytes,
+            windows::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status.is_err() {
+        let _ = logger.log_at(
+            &local_timestamp(),
+            "PERINGATAN token API gagal dibuat (BCryptGenRandom); API lokal mati",
+        );
+        return;
+    }
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = std::fs::create_dir_all(&paths.dir);
+    match std::fs::write(&path, format!("{token}\n")) {
+        Ok(()) => {
+            let _ = logger.log_at(
+                &local_timestamp(),
+                "token API lokal dibuat di folder data (ambil dengan `api token`)",
+            );
+        }
+        Err(e) => {
+            let _ = logger.log_at(
+                &local_timestamp(),
+                &format!("PERINGATAN token API gagal ditulis: {e}; API lokal mati"),
+            );
+        }
+    }
+}
+
+/// Server HTTP API lokal: bind 127.0.0.1 saja, bearer token
+/// wajib, aksi diteruskan ke thread host pemilik runtime.
+/// Kegagalan bind (port dipakai app lain) hanya mematikan
+/// API, hotspot tidak terpengaruh.
+fn spawn_api_server(
+    paths: AppPaths,
+    logger: Logger,
+    msg_tx: Sender<HostMessage>,
+) {
+    std::thread::spawn(move || {
+        let log = |message: &str| {
+            let _ = logger.log_at(&local_timestamp(), message);
+        };
+        let listener =
+            match std::net::TcpListener::bind(("127.0.0.1", API_PORT)) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log(&format!(
+                        "PERINGATAN API lokal gagal bind 127.0.0.1:{API_PORT}: {e}; API mati, hotspot tetap jalan"
+                    ));
+                    return;
+                }
+            };
+        log(&format!(
+            "API lokal hidup di http://127.0.0.1:{API_PORT}/api/v1 (bearer token, localhost saja)"
+        ));
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let paths = paths.clone();
+            let msg_tx = msg_tx.clone();
+            std::thread::spawn(move || {
+                handle_api_connection(stream, &paths, &msg_tx);
+            });
+        }
+    });
+}
+
+fn handle_api_connection(
+    mut stream: std::net::TcpStream,
+    paths: &AppPaths,
+    msg_tx: &Sender<HostMessage>,
+) {
+    use std::io::Read;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            break pos + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return respond(&mut stream, 431, &serde_json::json!({"ok": false, "error": "headers too large"}));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    if content_length > 64 * 1024 {
+        return respond(&mut stream, 413, &serde_json::json!({"ok": false, "error": "body too large"}));
+    }
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_length);
+    let body_text = String::from_utf8_lossy(&body).into_owned();
+    let request = match parse_http_request(&head, &body_text) {
+        Ok(request) => request,
+        Err(e) => return respond(&mut stream, e.status, &e.body_json()),
+    };
+    // Token dibaca tiap request: rotasi CLI berlaku langsung,
+    // file hilang/rusak = semua ditolak (fail-closed).
+    let token = std::fs::read_to_string(paths.dir.join(API_TOKEN_FILE))
+        .unwrap_or_default();
+    if !bearer_authorized(request.authorization.as_deref(), &token) {
+        return respond(
+            &mut stream,
+            401,
+            &serde_json::json!({"ok": false, "error": "missing or invalid bearer token"}),
+        );
+    }
+    let action = match route(&request) {
+        Ok(action) => action,
+        Err(e) => return respond(&mut stream, e.status, &e.body_json()),
+    };
+    let (reply_tx, reply_rx) = channel::<(u16, serde_json::Value)>();
+    if msg_tx.send(HostMessage::Api(action, reply_tx)).is_err() {
+        return respond(
+            &mut stream,
+            503,
+            &serde_json::json!({"ok": false, "error": "service host is not running"}),
+        );
+    }
+    match reply_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok((status, value)) => respond(&mut stream, status, &value),
+        Err(_) => respond(
+            &mut stream,
+            504,
+            &serde_json::json!({"ok": false, "error": "service host did not answer in 120 seconds"}),
+        ),
+    }
+}
+
+fn respond(stream: &mut std::net::TcpStream, status: u16, value: &serde_json::Value) {
+    use std::io::Write;
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    let body = value.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
 }
 
 /// Titik masuk yang dipanggil SCM di thread dispatcher.
@@ -234,6 +433,7 @@ fn host_loop() -> u32 {
             paths.dir.display()
         ));
     }
+    ensure_api_token(&paths, &logger);
     let acl_locked = lock_data_dir(&paths, &logger);
 
     let mut service = Service::new(paths.clone());
@@ -242,6 +442,7 @@ fn host_loop() -> u32 {
     let preserve_radio = Arc::new(AtomicBool::new(false));
 
     let (msg_tx, msg_rx) = channel::<HostMessage>();
+    let api_tx = msg_tx.clone();
     let handler: Arc<dyn Fn(ControlRequest) -> ControlResponse + Send + Sync> =
         Arc::new(move |request| {
             let (reply_tx, reply_rx) = channel::<ControlResponse>();
@@ -269,6 +470,14 @@ fn host_loop() -> u32 {
         return 1;
     }
     log("pipe kontrol service hidup; GUI/CLI adalah klien");
+    // API lokal hanya bila ACL folder data (tempat token)
+    // terbukti terkunci; gagal kunci = fail-closed, sama
+    // seperti login otomatis portal.
+    if acl_locked {
+        spawn_api_server(paths.clone(), Logger::new(paths.log.clone()), api_tx);
+    } else {
+        log("API lokal DIMATIKAN: ACL folder data gagal dikunci (fail-closed)");
+    }
     report_status(SERVICE_RUNNING, 0);
 
     // Keinginan hotspot nyala: dari config saat boot, diubah
@@ -338,6 +547,20 @@ fn host_loop() -> u32 {
                 }
                 let response =
                     run_control(&mut service, request, &preserve_radio);
+                let _ = reply.send(response);
+                last_tick = Instant::now();
+            }
+            Ok(HostMessage::Api(action, reply)) => {
+                match &action {
+                    ApiAction::Start | ApiAction::Restart => {
+                        desired_running = Config::load(&paths.config)
+                            .map(|cfg| cfg.auto_start_hotspot)
+                            .unwrap_or(false);
+                    }
+                    ApiAction::Stop => desired_running = false,
+                    _ => {}
+                }
+                let response = run_api(&mut service, action, &preserve_radio);
                 let _ = reply.send(response);
                 last_tick = Instant::now();
             }
