@@ -1,5 +1,6 @@
 //! Konfigurasi aplikasi sebagai JSON di disk.
 
+use crate::core::portal::{parse_portal_url, DEFAULT_LOGIN_URL, DEFAULT_STATUS_URL};
 use crate::core::schedule::NightSchedule;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -238,6 +239,25 @@ pub struct Config {
     /// Config lama tanpa field ini = true (default nyala).
     /// Hanya Mode Router; ICS tidak melewati NAT kita.
     pub ttl_normalize: bool,
+    /// Pantau sesi portal voucher MikroTik berkala dari
+    /// service + login otomatis saat logout terdeteksi.
+    /// Config lama tanpa field ini = mati.
+    pub portal_monitor_enabled: bool,
+    /// Login otomatis saat logout terdeteksi. Terpisah dari
+    /// pantau: monitor boleh nyala untuk notifikasi saja.
+    /// Config lama tanpa field ini = true (perilaku saat
+    /// fitur pertama dibangun: pantau + login satu toggle).
+    pub portal_auto_login_enabled: bool,
+    /// Kode voucher terenkripsi DPAPI (machine scope, hex).
+    /// TIDAK PERNAH plaintext: config.json ikut backup
+    /// berputar, kode asli hanya di memori GUI/service.
+    /// Kosong = pantau status saja, tanpa login otomatis.
+    pub voucher_code_dpapi: String,
+    /// URL cek status portal (diakses dari dalam jaringan
+    /// voucher; halaman "Hi, <kode>" = sesi aktif).
+    pub portal_status_url: String,
+    /// URL login portal (form MikroTik, CHAP bila ada).
+    pub portal_login_url: String,
     pub net: RouterNet,
 }
 
@@ -264,6 +284,11 @@ impl Default for Config {
             bandwidth_auto_fair: false,
             dns_mode: DnsMode::Upstream,
             ttl_normalize: true,
+            portal_monitor_enabled: false,
+            portal_auto_login_enabled: true,
+            voucher_code_dpapi: String::new(),
+            portal_status_url: DEFAULT_STATUS_URL.into(),
+            portal_login_url: DEFAULT_LOGIN_URL.into(),
             net: RouterNet::default(),
         }
     }
@@ -312,6 +337,17 @@ impl Config {
             total_kbps: self.bandwidth_total_kbps,
             auto_fair: self.bandwidth_auto_fair,
         }
+    }
+
+    /// URL portal wajib http:// sah (lihat core::portal).
+    /// Divalidasi walau monitor mati supaya field yang salah
+    /// ketik ketahuan saat Simpan, bukan saat logout pertama.
+    pub fn validate_portal(&self) -> Result<(), String> {
+        parse_portal_url(&self.portal_status_url)
+            .map_err(|e| format!("URL status portal: {e}"))?;
+        parse_portal_url(&self.portal_login_url)
+            .map_err(|e| format!("URL login portal: {e}"))?;
+        Ok(())
     }
 
     pub fn validate_bandwidth(&self) -> Result<(), String> {
@@ -486,6 +522,11 @@ mod tests {
             bandwidth_auto_fair: true,
             dns_mode: DnsMode::Family,
             ttl_normalize: false,
+            portal_monitor_enabled: true,
+            portal_auto_login_enabled: false,
+            voucher_code_dpapi: "deadbeef".into(),
+            portal_status_url: "http://10.10.0.1/status".into(),
+            portal_login_url: "http://10.10.0.1/login".into(),
             net: RouterNet::default(),
         };
         cfg.save(&path).unwrap();
@@ -731,9 +772,24 @@ mod tests {
     }
 
     #[test]
+    fn portal_defaults_old_config() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.portal_monitor_enabled);
+        assert!(cfg.portal_auto_login_enabled);
+        assert!(cfg.voucher_code_dpapi.is_empty());
+        assert_eq!(cfg.portal_status_url, DEFAULT_STATUS_URL);
+        assert_eq!(cfg.portal_login_url, DEFAULT_LOGIN_URL);
+        assert!(cfg.validate_portal().is_ok());
+        let mut bad = Config::default();
+        bad.portal_status_url = "https://rans.net/status".into();
+        assert!(bad.validate_portal().is_err());
+    }
+
+    #[test]
     fn default_language_english_old_config_keeps_indonesian() {
         assert_eq!(Config::default().language, Language::En);
         let cfg: Config = serde_json::from_str(r#"{"language":"id"}"#).unwrap();
         assert_eq!(cfg.language, Language::Id);
     }
 }
+

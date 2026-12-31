@@ -56,6 +56,16 @@ pub enum UpstreamNotification {
     /// Eskalasi reboot jatuh tempo tapi ditahan config
     /// `auto_reboot` mati / cooldown anti-loop.
     RebootHeld,
+    /// Sesi portal voucher terdeteksi logout (halaman status
+    /// berubah jadi form login). Login otomatis dicoba
+    /// sesudahnya bila kode voucher terisi.
+    PortalLoggedOut,
+    /// Login otomatis portal berhasil / sesi aktif lagi
+    /// sesudah episode logout yang dinotifikasi.
+    PortalRecovered,
+    /// Login otomatis portal gagal (kode ditolak / portal
+    /// tidak menjawab); dicoba lagi dengan backoff.
+    PortalLoginFailed,
 }
 
 /// Penentu murni balloon tray upstream: sekali per transisi,
@@ -345,8 +355,8 @@ mod tests {
 
     #[test]
     fn parse_profile_from_netsh() {
-        let out = "    Name                   : Wi-Fi\n    SSID                   : VOUCHER CONTOH\n    Profile                : VOUCHER CONTOH\n    State                  : connected\n";
-        assert_eq!(parse_wlan_profile(out).as_deref(), Some("VOUCHER CONTOH"));
+        let out = "    Name                   : Wi-Fi\n    SSID                   : VOUCHER-WIFI\n    Profile                : VOUCHER-WIFI\n    State                  : connected\n";
+        assert_eq!(parse_wlan_profile(out).as_deref(), Some("VOUCHER-WIFI"));
         assert_eq!(parse_wlan_profile("    State : disconnected\n"), None);
         assert_eq!(parse_wlan_profile("    Profile : \n"), None);
     }

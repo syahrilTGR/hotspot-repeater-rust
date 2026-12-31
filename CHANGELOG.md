@@ -4,10 +4,21 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-31
 
 ### Ditambahkan
 
+- Pantau portal voucher MikroTik dari service tiap 60 detik:
+  field kode voucher + URL cek status (default
+  `http://rans.net/status`) + URL login (default
+  `http://rans.net/login`) di Pengaturan, toggle Pantau dan Login
+  otomatis terpisah. Logout terdeteksi dari halaman status
+  ("Hi, <kode>" = sesi aktif), notifikasi tray + log tersamar,
+  login otomatis POST MikroTik CHAP MD5 bila challenge ada
+  (username = password = kode voucher), verifikasi ulang ke
+  halaman status, retry backoff 60-300 detik. Kode voucher
+  tersimpan terenkripsi DPAPI machine scope, tidak pernah
+  plaintext di config/log.
 - Normalisasi TTL paket NAT keluar ke 128 (nilai bawaan host
   Windows), opsi Pengaturan bawaan nyala, Mode Router, berlaku
   live tanpa restart.

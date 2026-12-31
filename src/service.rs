@@ -24,6 +24,11 @@ use crate::core::watchdog::{
     WatchdogAction, REBOOT_AFTER_DOWN_CHECKS, REBOOT_COOLDOWN_SECS,
 };
 use crate::core::hotspot::{start_hotspot, start_hotspot_router, stop_hotspot, IcsSharing, WinError, WlanHostedNetwork};
+use crate::core::portal::{
+    login_backoff_secs, login_body, mask_code, parse_chap, parse_http_response,
+    parse_portal_url, parse_status, resolve_redirect, HttpResponse, PortalStatus,
+    PortalUrl, PORTAL_CHECK_SECS,
+};
 use crate::core::control::{classify_health, Health};
 use crate::core::service_mode::RuntimeOwner;
 use crate::core::state::{
@@ -37,7 +42,8 @@ use crate::win::{
     hosted_adapter_index,
     install_autostart, is_admin, list_adapters, local_minutes_of_day, local_timestamp,
     remove_autostart,
-    disable_wlan_power_saving, local_date, run_quiet, AdapterInfo, AntiSleepGuard,
+    decrypt_voucher_code, disable_wlan_power_saving, local_date, run_quiet,
+    AdapterInfo, AntiSleepGuard,
     RouterRuntime,
     SharingKind, WinIcs, WinWlan,
 };
@@ -102,6 +108,11 @@ pub struct Snapshot {
     /// Runtime Router (DHCP/DNS/NAT) hidup di proses ini.
     /// Radio Started tanpa ini = setengah jadi (stuck IP).
     pub runtime_alive: bool,
+    /// Pantau portal voucher aktif di config service.
+    pub portal_monitor_enabled: bool,
+    /// Sesi portal terakhir terbaca: Some(true) aktif,
+    /// Some(false) logout, None belum terbaca/monitor mati.
+    pub portal_logged_in: Option<bool>,
 }
 
 /// Batas antrean notifikasi tray yang menunggu GUI. Service
@@ -219,6 +230,51 @@ pub struct Service {
     usage_last_date: Option<LocalDate>,
     /// Error riwayat sudah terlog (anti spam log tiap snapshot).
     usage_error_logged: bool,
+    /// Pantau + login otomatis portal voucher MikroTik.
+    portal: PortalMonitor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalState {
+    LoggedIn,
+    LoggedOut,
+    Unknown,
+}
+
+/// Keadaan pantau portal voucher di service. Kode voucher
+/// hanya disimpan sebagai blob DPAPI config; plaintext hanya
+/// sesaat di memori saat login otomatis dicoba.
+#[derive(Debug, Clone)]
+struct PortalMonitor {
+    enabled: bool,
+    auto_login: bool,
+    code_dpapi: String,
+    status_url: String,
+    login_url: String,
+    state: Option<PortalState>,
+    last_check: Option<std::time::Instant>,
+    failed_attempts: u32,
+    next_login_at: Option<std::time::Instant>,
+    login_failed_notified: bool,
+    error_logged: bool,
+}
+
+impl Default for PortalMonitor {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_login: true,
+            code_dpapi: String::new(),
+            status_url: crate::core::portal::DEFAULT_STATUS_URL.into(),
+            login_url: crate::core::portal::DEFAULT_LOGIN_URL.into(),
+            state: None,
+            last_check: None,
+            failed_attempts: 0,
+            next_login_at: None,
+            login_failed_notified: false,
+            error_logged: false,
+        }
+    }
 }
 
 impl Service {
@@ -326,6 +382,7 @@ impl Service {
             usage_last_flush: std::time::Instant::now(),
             usage_last_date: None,
             usage_error_logged: false,
+            portal: PortalMonitor::default(),
         };
         service.last_disk_state = service.persisted.clone();
         // Jadwal jam malam dimuat sejak launch (bukan menunggu
@@ -335,8 +392,9 @@ impl Service {
         match Config::load(&service.paths.config) {
             Ok(cfg) => {
                 if !cfg.night_schedules.is_empty() {
-                    service.set_night_schedules(cfg.night_schedules);
+                    service.set_night_schedules(cfg.night_schedules.clone());
                 }
+                service.set_portal_config(&cfg);
             }
             Err(e) => service.log(&format!(
                 "jadwal jam malam tidak dimuat, config tidak terbaca: {e}"
@@ -421,6 +479,45 @@ impl Service {
         self.set_dns_mode(cfg.effective_dns_mode(), shared_dns);
         self.set_auto_reboot(cfg.auto_reboot);
         self.set_notify_upstream(cfg.notify_upstream);
+        self.set_portal_config(cfg);
+    }
+
+    /// Terapkan setting portal voucher. Perubahan mereset
+    /// jadwal cek + backoff supaya setting baru langsung
+    /// terbukti pada tick berikutnya; save berulang tanpa
+    /// perubahan tidak mengulang log/cek.
+    pub fn set_portal_config(&mut self, cfg: &Config) {
+        let changed = self.portal.enabled != cfg.portal_monitor_enabled
+            || self.portal.auto_login != cfg.portal_auto_login_enabled
+            || self.portal.code_dpapi != cfg.voucher_code_dpapi
+            || self.portal.status_url != cfg.portal_status_url
+            || self.portal.login_url != cfg.portal_login_url;
+        if !changed {
+            return;
+        }
+        self.portal.enabled = cfg.portal_monitor_enabled;
+        self.portal.auto_login = cfg.portal_auto_login_enabled;
+        self.portal.code_dpapi = cfg.voucher_code_dpapi.clone();
+        self.portal.status_url = cfg.portal_status_url.clone();
+        self.portal.login_url = cfg.portal_login_url.clone();
+        self.portal.state = None;
+        self.portal.last_check = None;
+        self.portal.failed_attempts = 0;
+        self.portal.next_login_at = None;
+        self.portal.login_failed_notified = false;
+        self.portal.error_logged = false;
+        self.log(&format!(
+            "pantau portal voucher: {}, login otomatis {}, status {}, login {}, kode {}",
+            if self.portal.enabled { "aktif" } else { "mati" },
+            if self.portal.auto_login { "aktif" } else { "mati" },
+            self.portal.status_url,
+            self.portal.login_url,
+            if self.portal.code_dpapi.is_empty() {
+                "kosong (pantau saja)"
+            } else {
+                "terisi (DPAPI)"
+            }
+        ));
     }
 
     fn fail<T>(&mut self, context: &str, err: WinError) -> Result<T, WinError> {
@@ -1121,6 +1218,7 @@ impl Service {
         self.watchdog.reset();
         self.auto_reboot = cfg.auto_reboot;
         self.notify_upstream = cfg.notify_upstream;
+        self.set_portal_config(cfg);
         self.upstream_notify.reset();
         self.pending_upstream_notifications.clear();
         self.pending_new_clients.clear();
@@ -1260,7 +1358,7 @@ impl Service {
             self.stop_without_known_installed(restore)
         };
         // Verifikasi radio benar-benar mati: Keluar/Stop tidak
-        // boleh mengaku bersih selagi SSID masih broadcast tanpa
+        // boleh mengaku bersih selagi SYH masih broadcast tanpa
         // runtime. Masih Started -> force_stop sekali lagi,
         // tetap Started -> Stop gagal terlihat, app tidak keluar
         // senyap. Status tidak terbaca tidak menggagalkan Stop
@@ -1543,13 +1641,344 @@ impl Service {
         }
     }
 
+
+    /// Satu request HTTP portal (tanpa TLS, portal MikroTik
+    /// lokal). Timeout pendek: ini jalan di thread service,
+    /// pipe snapshot tidak boleh tertahan lama.
+    fn portal_http(
+        &self,
+        method: &str,
+        url: &PortalUrl,
+        body: Option<&str>,
+        cookies: &[String],
+    ) -> Result<HttpResponse, String> {
+        use std::io::{Read, Write};
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<_> = url
+            .authority()
+            .to_socket_addrs()
+            .map_err(|e| format!("resolusi {} gagal: {e}", url.host))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("resolusi {} kosong", url.host));
+        }
+        let timeout = Duration::from_secs(3);
+        let mut stream = None;
+        let mut last_err = String::new();
+        for addr in &addrs {
+            match std::net::TcpStream::connect_timeout(addr, timeout) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let mut stream = stream.ok_or_else(|| {
+            format!("koneksi {} gagal: {last_err}", url.authority())
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut request = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: HotspotRepeaterRust\r\nAccept: text/html\r\nConnection: close\r\n",
+            url.path,
+            url.host_header()
+        );
+        if !cookies.is_empty() {
+            request.push_str(&format!("Cookie: {}\r\n", cookies.join("; ")));
+        }
+        if let Some(body) = body {
+            request.push_str(&format!(
+                "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        request.push_str("\r\n");
+        if let Some(body) = body {
+            request.push_str(body);
+        }
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("kirim request portal gagal: {e}"))?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > 512 * 1024 {
+                        return Err("respons portal terlalu besar".into());
+                    }
+                }
+                Err(e) => {
+                    if raw.is_empty() {
+                        return Err(format!("baca respons portal gagal: {e}"));
+                    }
+                    break;
+                }
+            }
+        }
+        parse_http_response(&raw)
+    }
+
+    /// GET mengikuti redirect portal (maks 3), mengumpulkan
+    /// cookie sepanjang jalan untuk POST login berikutnya.
+    fn portal_get(
+        &self,
+        url: &PortalUrl,
+    ) -> Result<(HttpResponse, PortalUrl, Vec<String>), String> {
+        let mut current = url.clone();
+        let mut cookies: Vec<String> = Vec::new();
+        for _ in 0..=3 {
+            let response = self.portal_http("GET", &current, None, &cookies)?;
+            for cookie in &response.cookies {
+                let name = cookie.split('=').next().unwrap_or_default();
+                cookies.retain(|c| c.split('=').next() != Some(name));
+                cookies.push(cookie.clone());
+            }
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = &response.location {
+                    current = resolve_redirect(&current, location)?;
+                    continue;
+                }
+            }
+            return Ok((response, current, cookies));
+        }
+        Err("redirect portal terlalu banyak".into())
+    }
+
+    fn portal_notify(&mut self, notification: UpstreamNotification) {
+        if self.notify_upstream {
+            self.queue_upstream_notification(Some(notification));
+        }
+    }
+
+    /// Cek status portal berkala + login otomatis saat logout.
+    /// Dipanggil dari tick watchdog 30 detik, di-throttle
+    /// PORTAL_CHECK_SECS di sini. Semua log kode tersamar.
+    fn check_portal(&mut self) {
+        if !self.portal.enabled {
+            return;
+        }
+        if let Some(last) = self.portal.last_check {
+            if last.elapsed() < Duration::from_secs(PORTAL_CHECK_SECS) {
+                return;
+            }
+        }
+        self.portal.last_check = Some(std::time::Instant::now());
+        let status_url = match parse_portal_url(&self.portal.status_url) {
+            Ok(url) => url,
+            Err(e) => {
+                if !self.portal.error_logged {
+                    self.portal.error_logged = true;
+                    self.log(&format!("portal voucher: URL status tidak valid: {e}"));
+                }
+                return;
+            }
+        };
+        let (response, _final_url, _cookies) = match self.portal_get(&status_url) {
+            Ok(result) => result,
+            Err(e) => {
+                if !self.portal.error_logged {
+                    self.portal.error_logged = true;
+                    self.log(&format!(
+                        "portal voucher: cek status {} gagal: {e}",
+                        self.portal.status_url
+                    ));
+                }
+                return;
+            }
+        };
+        self.portal.error_logged = false;
+        match parse_status(&response.body) {
+            PortalStatus::LoggedIn { username } => {
+                let was_out = self.portal.state == Some(PortalState::LoggedOut);
+                if self.portal.state != Some(PortalState::LoggedIn) {
+                    self.log(&format!(
+                        "portal voucher: sesi aktif{}",
+                        username
+                            .as_deref()
+                            .map(|u| format!(" (Hi, {})", mask_code(u)))
+                            .unwrap_or_default()
+                    ));
+                }
+                self.portal.state = Some(PortalState::LoggedIn);
+                self.portal.failed_attempts = 0;
+                self.portal.next_login_at = None;
+                self.portal.login_failed_notified = false;
+                if was_out {
+                    self.info = Some("Sesi voucher aktif lagi.".to_string());
+                    self.portal_notify(UpstreamNotification::PortalRecovered);
+                }
+            }
+            PortalStatus::LoggedOut => {
+                if self.portal.state != Some(PortalState::LoggedOut) {
+                    self.log(
+                        "portal voucher: sesi LOGOUT terdeteksi dari halaman status",
+                    );
+                    self.info = Some(
+                        if self.portal.auto_login {
+                            "Sesi voucher logout; login otomatis dicoba."
+                        } else {
+                            "Sesi voucher logout; login otomatis mati."
+                        }
+                        .to_string(),
+                    );
+                    self.portal_notify(UpstreamNotification::PortalLoggedOut);
+                }
+                self.portal.state = Some(PortalState::LoggedOut);
+                self.try_portal_login(&response.body);
+            }
+            PortalStatus::Unknown => {
+                if self.portal.state != Some(PortalState::Unknown) {
+                    self.log(&format!(
+                        "portal voucher: halaman status tidak dikenali (HTTP {}, {} byte); login otomatis tidak dicoba",
+                        response.status,
+                        response.body.len()
+                    ));
+                }
+                self.portal.state = Some(PortalState::Unknown);
+            }
+        }
+    }
+
+    /// Login otomatis sesudah logout terdeteksi. Username =
+    /// password = kode voucher; CHAP MD5 bila halaman login
+    /// membawa challenge. Verifikasi selalu lewat halaman
+    /// status sesudah POST, bukan percaya respons POST saja.
+    fn try_portal_login(&mut self, status_body: &str) {
+        if !self.portal.auto_login || self.portal.code_dpapi.is_empty() {
+            return;
+        }
+        if let Some(next) = self.portal.next_login_at {
+            if std::time::Instant::now() < next {
+                return;
+            }
+        }
+        let code = match decrypt_voucher_code(&self.portal.code_dpapi) {
+            Ok(code) if !code.trim().is_empty() => code,
+            Ok(_) => return,
+            Err(e) => {
+                self.log(&format!(
+                    "portal voucher: kode voucher tidak bisa dibuka DPAPI: {e}"
+                ));
+                self.portal_login_failed();
+                return;
+            }
+        };
+        let login_url = match parse_portal_url(&self.portal.login_url) {
+            Ok(url) => url,
+            Err(e) => {
+                self.log(&format!("portal voucher: URL login tidak valid: {e}"));
+                self.portal_login_failed();
+                return;
+            }
+        };
+        // Challenge CHAP bisa sudah ada di halaman status yang
+        // berubah jadi form; kalau tidak, ambil halaman login.
+        let mut chap = parse_chap(status_body);
+        let mut cookies: Vec<String> = Vec::new();
+        let mut post_url = login_url.clone();
+        if chap.is_none() {
+            match self.portal_get(&login_url) {
+                Ok((page, final_url, page_cookies)) => {
+                    chap = parse_chap(&page.body);
+                    cookies = page_cookies;
+                    post_url = final_url;
+                    if parse_status(&page.body)
+                        == (PortalStatus::LoggedIn { username: None })
+                    {
+                        // Sudah login di antara cek dan percobaan.
+                        self.portal.state = Some(PortalState::LoggedIn);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    self.log(&format!(
+                        "portal voucher: ambil halaman login gagal: {e}"
+                    ));
+                    self.portal_login_failed();
+                    return;
+                }
+            }
+        }
+        self.log(&format!(
+            "portal voucher: mencoba login otomatis kode {} ({})",
+            mask_code(&code),
+            if chap.is_some() { "CHAP MD5" } else { "form biasa" }
+        ));
+        let body = login_body(
+            &code,
+            chap.as_ref().map(|(id, challenge)| (*id, challenge.as_slice())),
+        );
+        if let Err(e) = self.portal_http("POST", &post_url, Some(&body), &cookies) {
+            self.log(&format!("portal voucher: POST login gagal: {e}"));
+            self.portal_login_failed();
+            return;
+        }
+        // Verifikasi dari halaman status.
+        let status_url = match parse_portal_url(&self.portal.status_url) {
+            Ok(url) => url,
+            Err(_) => return,
+        };
+        match self.portal_get(&status_url) {
+            Ok((page, _, _)) => match parse_status(&page.body) {
+                PortalStatus::LoggedIn { username } => {
+                    self.log(&format!(
+                        "portal voucher: login otomatis BERHASIL, sesi aktif{}",
+                        username
+                            .as_deref()
+                            .map(|u| format!(" (Hi, {})", mask_code(u)))
+                            .unwrap_or_default()
+                    ));
+                    self.portal.state = Some(PortalState::LoggedIn);
+                    self.portal.failed_attempts = 0;
+                    self.portal.next_login_at = None;
+                    self.portal.login_failed_notified = false;
+                    self.info =
+                        Some("Sesi voucher login otomatis berhasil.".to_string());
+                    self.portal_notify(UpstreamNotification::PortalRecovered);
+                }
+                _ => {
+                    self.log(
+                        "portal voucher: login otomatis belum berhasil, status masih logout/tidak dikenali",
+                    );
+                    self.portal_login_failed();
+                }
+            },
+            Err(e) => {
+                self.log(&format!(
+                    "portal voucher: verifikasi status sesudah login gagal: {e}"
+                ));
+                self.portal_login_failed();
+            }
+        }
+    }
+
+    fn portal_login_failed(&mut self) {
+        self.portal.failed_attempts += 1;
+        let backoff = login_backoff_secs(self.portal.failed_attempts);
+        self.portal.next_login_at = Some(
+            std::time::Instant::now() + Duration::from_secs(backoff),
+        );
+        self.log(&format!(
+            "portal voucher: percobaan login gagal ke-{}, dicoba lagi dalam {backoff} detik",
+            self.portal.failed_attempts
+        ));
+        if !self.portal.login_failed_notified {
+            self.portal.login_failed_notified = true;
+            self.portal_notify(UpstreamNotification::PortalLoginFailed);
+        }
+    }
+
     /// Cek berkala (tiap `UPSTREAM_CHECK_SECS` detik saat
     /// running): watchdog upstream probe gateway/DNS. Putus ->
     /// log jelas + status GUI upstream putus, hotspot tetap
     /// nyala. Reconnect HANYA bila asosiasi Wi-Fi benar-benar
     /// putus (adapter down/tidak ada IP), memakai profil
     /// tersimpan yang sama tanpa ganti MAC/identitas dan tanpa
-    /// menyentuh captive portal/sesi voucher (syarat Syahril:
+    /// menyentuh captive portal/sesi voucher (syarat user:
     /// watchdog tidak boleh bikin voucher login ulang). Bila
     /// masih terasosiasi tapi gateway/DNS mati, TIDAK ada
     /// disconnect/kick agresif — cukup deteksi+log+status,
@@ -1557,6 +1986,9 @@ impl Service {
     /// berubah -> NAT Router diperbarui. Mode ICS: sharing
     /// hilang sesudah upstream sehat dipasang lagi.
     pub fn check_upstream_and_retry(&mut self) {
+        // Portal dipantau walau hotspot mati: sesi voucher
+        // yang logout sebelum Start tetap terdeteksi/login.
+        self.check_portal();
         if !self.running {
             return;
         }
@@ -2515,7 +2947,7 @@ impl Service {
             running: self.running,
             // Radio Started selalu bisa (dan saat Keluar wajib)
             // dimatikan, walau state persisten sudah absen:
-            // keluar app tidak boleh meninggalkan SSID broadcast
+            // keluar app tidak boleh meninggalkan hotspot broadcast
             // tanpa runtime/internet.
             can_stop: self.running
                 || hotspot_state == Some(2)
@@ -2541,6 +2973,12 @@ impl Service {
             last_error: self.last_error.clone(),
             new_clients,
             upstream_notifications,
+            portal_monitor_enabled: self.portal.enabled,
+            portal_logged_in: match self.portal.state {
+                Some(PortalState::LoggedIn) => Some(true),
+                Some(PortalState::LoggedOut) => Some(false),
+                _ => None,
+            },
             recovering: self.orphan_recovery_pending,
             runtime_alive: self.router.as_ref().map(|r| r.alive()).unwrap_or(false),
         }

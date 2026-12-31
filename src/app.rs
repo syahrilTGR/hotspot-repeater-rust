@@ -29,7 +29,8 @@ use crate::service::{Service, Snapshot};
 use crate::core::usage::UsageStore;
 use crate::core::watchdog::UpstreamNotification;
 use crate::win::{
-    acquire_single_instance_retry, focus_existing_window, is_admin, local_date,
+    acquire_single_instance_retry, decrypt_voucher_code, encrypt_voucher_code,
+    focus_existing_window, is_admin, local_date,
     local_timestamp, restart_as_admin_with_extra_arg, show_error_message_box,
     show_info_message_box, spawn_tray, TrayEvent, TrayHandle,
 };
@@ -160,6 +161,11 @@ const IDC_DNS_NOTE: i32 = 1050;
 const IDC_HISTORY: i32 = 1051;
 const IDC_NOTIFY_UPSTREAM: i32 = 1052;
 const IDC_TTL_NORMALIZE: i32 = 1053;
+const IDC_PORTAL_CODE: i32 = 1054;
+const IDC_PORTAL_MONITOR: i32 = 1055;
+const IDC_PORTAL_STATUS_URL: i32 = 1056;
+const IDC_PORTAL_LOGIN_URL: i32 = 1057;
+const IDC_PORTAL_AUTO_LOGIN: i32 = 1058;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -728,6 +734,14 @@ struct Controls {
     bandwidth_total_unit: HWND,
     auto_fair: HWND,
     ttl_normalize: HWND,
+    portal_code_label: HWND,
+    portal_code: HWND,
+    portal_monitor: HWND,
+    portal_auto_login: HWND,
+    portal_status_label: HWND,
+    portal_status_url: HWND,
+    portal_login_label: HWND,
+    portal_login_url: HWND,
     schedule_label: HWND,
     schedule_enabled: HWND,
     schedule_start: HWND,
@@ -801,6 +815,14 @@ impl Controls {
             bandwidth_total_unit: n,
             auto_fair: n,
             ttl_normalize: n,
+            portal_code_label: n,
+            portal_code: n,
+            portal_monitor: n,
+            portal_auto_login: n,
+            portal_status_label: n,
+            portal_status_url: n,
+            portal_login_label: n,
+            portal_login_url: n,
             schedule_label: n,
             schedule_enabled: n,
             schedule_start: n,
@@ -814,7 +836,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 67] {
+    fn all(&self) -> [HWND; 75] {
         [
             self.heading,
             self.subtitle,
@@ -873,6 +895,14 @@ impl Controls {
             self.bandwidth_total_unit,
             self.auto_fair,
             self.ttl_normalize,
+            self.portal_code_label,
+            self.portal_code,
+            self.portal_monitor,
+            self.portal_auto_login,
+            self.portal_status_label,
+            self.portal_status_url,
+            self.portal_login_label,
+            self.portal_login_url,
             self.schedule_label,
             self.schedule_enabled,
             self.schedule_start,
@@ -910,6 +940,20 @@ struct App {
     bandwidth_total_kbps: u32,
     bandwidth_auto_fair: bool,
     ttl_normalize: bool,
+    /// Pantau + login otomatis portal voucher MikroTik.
+    portal_monitor_enabled: bool,
+    portal_auto_login_enabled: bool,
+    /// Kode voucher plaintext hanya di memori GUI; yang
+    /// disimpan config adalah blob DPAPI di bawah.
+    voucher_code: String,
+    voucher_code_dpapi: String,
+    /// Kode plaintext terakhir yang sudah terenkripsi ke
+    /// blob: save berulang tanpa perubahan tidak mengenkripsi
+    /// ulang (blob DPAPI berubah tiap enkripsi, config ikut
+    /// berubah dan backup berputar sia-sia).
+    voucher_code_saved: String,
+    portal_status_url: String,
+    portal_login_url: String,
     night_schedules: Vec<NightSchedule>,
     /// Mode DNS efektif yang ditampilkan combobox (config lama
     /// DNS eksplisit tampil Custom) + IP kustom yang
@@ -1037,6 +1081,17 @@ impl App {
             String::new()
         };
         let dns_applied = (dns_mode, cfg.router_net_for_runtime().dns);
+        // Kode voucher dibuka DPAPI untuk field Pengaturan.
+        // Gagal buka (blob dari mesin lain/rusak): field kosong
+        // dan blob lama dipertahankan apa adanya selama user
+        // tidak mengisi kode baru (voucher_code_saved kosong
+        // sama dengan field, jadi save tidak menimpanya).
+        let (voucher_code, voucher_error) =
+            match decrypt_voucher_code(&cfg.voucher_code_dpapi) {
+                Ok(code) => (code, None),
+                Err(e) => (String::new(), Some(e.to_string())),
+            };
+        let config_error = config_error.or(voucher_error);
         Self {
             // Service memiliki auto-start boot; GUI klien yang
             // dibuka task logon tidak menyalakan hotspot sendiri
@@ -1061,6 +1116,13 @@ impl App {
             bandwidth_total_kbps: cfg.bandwidth_total_kbps,
             bandwidth_auto_fair: cfg.bandwidth_auto_fair,
             ttl_normalize: cfg.ttl_normalize,
+            portal_monitor_enabled: cfg.portal_monitor_enabled,
+            portal_auto_login_enabled: cfg.portal_auto_login_enabled,
+            voucher_code_saved: voucher_code.clone(),
+            voucher_code,
+            voucher_code_dpapi: cfg.voucher_code_dpapi,
+            portal_status_url: cfg.portal_status_url,
+            portal_login_url: cfg.portal_login_url,
             night_schedules: cfg.night_schedules,
             dns_mode,
             custom_dns,
@@ -1145,6 +1207,11 @@ impl App {
             bandwidth_total_kbps: self.bandwidth_total_kbps,
             bandwidth_auto_fair: self.bandwidth_auto_fair,
             ttl_normalize: self.ttl_normalize,
+            portal_monitor_enabled: self.portal_monitor_enabled,
+            portal_auto_login_enabled: self.portal_auto_login_enabled,
+            voucher_code_dpapi: self.voucher_code_dpapi.clone(),
+            portal_status_url: self.portal_status_url.clone(),
+            portal_login_url: self.portal_login_url.clone(),
             night_schedules: self.night_schedules.clone(),
             dns_mode: self.dns_mode,
             net: self.net.clone(),
@@ -1436,7 +1503,29 @@ impl App {
             self.local_error = Some(format!("Setting jaringan tidak valid: {e}"));
             return;
         }
+        // Kode voucher berubah: enkripsi DPAPI dulu, plaintext
+        // tidak pernah masuk config.json. Gagal enkripsi =
+        // save batal terlihat, bukan fallback plaintext.
+        if self.voucher_code.trim() != self.voucher_code_saved {
+            match encrypt_voucher_code(&self.voucher_code) {
+                Ok(blob) => {
+                    self.voucher_code_dpapi = blob;
+                    self.voucher_code_saved =
+                        self.voucher_code.trim().to_string();
+                }
+                Err(e) => {
+                    self.local_error = Some(format!(
+                        "Kode voucher gagal dienkripsi DPAPI: {e}"
+                    ));
+                    return;
+                }
+            }
+        }
         let cfg = self.form_config(autostart);
+        if let Err(e) = cfg.validate_portal() {
+            self.local_error = Some(format!("Setting portal voucher tidak valid: {e}"));
+            return;
+        }
         if let Err(e) = cfg.save(&self.paths.config) {
             self.local_error = Some(format!("gagal menyimpan konfigurasi: {e}"));
         } else {
@@ -1498,6 +1587,15 @@ impl App {
         }
         self.bandwidth_auto_fair = is_checked(self.controls.auto_fair);
         self.ttl_normalize = is_checked(self.controls.ttl_normalize);
+        self.portal_monitor_enabled =
+            is_checked(self.controls.portal_monitor);
+        self.portal_auto_login_enabled =
+            is_checked(self.controls.portal_auto_login);
+        self.voucher_code = get_text(self.controls.portal_code);
+        self.portal_status_url =
+            get_text(self.controls.portal_status_url).trim().to_string();
+        self.portal_login_url =
+            get_text(self.controls.portal_login_url).trim().to_string();
         let sel = unsafe {
             SendMessageW(self.controls.upstream, CB_GETCURSEL, None, None).0
         };
@@ -1653,7 +1751,7 @@ impl App {
             self.request_stop();
         } else if self.snapshot.can_stop {
             // Radio/state masih ada tapi bukan Administrator:
-            // jangan keluar senyap meninggalkan SSID broadcast
+            // jangan keluar senyap meninggalkan hotspot broadcast
             // tanpa runtime. Tampilkan jendela + banner restart
             // as Administrator; Keluar sesudah itu mematikan
             // radio bersih dulu.
@@ -1861,6 +1959,18 @@ impl App {
                                     UpstreamNotification::RebootHeld => (
                                         t.upstream_notify_reboot,
                                         t.upstream_notify_reboot_held,
+                                    ),
+                                    UpstreamNotification::PortalLoggedOut => (
+                                        t.portal_notify_logged_out,
+                                        t.portal_notify_logged_out_body,
+                                    ),
+                                    UpstreamNotification::PortalRecovered => (
+                                        t.portal_notify_recovered,
+                                        t.portal_notify_recovered_body,
+                                    ),
+                                    UpstreamNotification::PortalLoginFailed => (
+                                        t.portal_notify_failed,
+                                        t.portal_notify_failed_body,
                                     ),
                                 };
                                 tray.notify(title, body);
@@ -2535,6 +2645,33 @@ impl App {
         c.bandwidth_total_unit = self.create_setting(
             "STATIC", t.bandwidth_total, child | SS_NOPREFIX,
             IDC_BANDWIDTH_TOTAL_UNIT, f)?;
+        // Portal voucher MikroTik: kode (password edit, DPAPI
+        // saat Simpan) + checkbox pantau/login otomatis, lalu
+        // URL cek status dan URL login yang bisa diubah.
+        c.portal_code_label = self.create_setting(
+            "STATIC", t.portal_code, child | SS_NOPREFIX, -1, f)?;
+        c.portal_code = self.create_setting(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32
+                | ES_PASSWORD as u32,
+            IDC_PORTAL_CODE, f)?;
+        c.portal_monitor = self.create_setting(
+            "BUTTON", t.portal_monitor,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_PORTAL_MONITOR, f)?;
+        c.portal_auto_login = self.create_setting(
+            "BUTTON", t.portal_auto_login,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_PORTAL_AUTO_LOGIN, f)?;
+        c.portal_status_label = self.create_setting(
+            "STATIC", t.portal_status_url, child | SS_NOPREFIX, -1, f)?;
+        c.portal_status_url = self.create_setting(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32,
+            IDC_PORTAL_STATUS_URL, f)?;
+        c.portal_login_label = self.create_setting(
+            "STATIC", t.portal_login_url, child | SS_NOPREFIX, -1, f)?;
+        c.portal_login_url = self.create_setting(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32,
+            IDC_PORTAL_LOGIN_URL, f)?;
         c.save = self.create_setting("BUTTON", t.save, child | tab, IDC_SAVE, f)?;
         c.start = self.create_control("BUTTON", "&Start", child | tab, IDC_START, f)?;
         c.stop = self.create_control("BUTTON", "S&top", child | tab, IDC_STOP, f)?;
@@ -2718,6 +2855,23 @@ impl App {
                 &self.bandwidth_total_kbps.to_string());
             set_checked(self.controls.auto_fair, self.bandwidth_auto_fair);
             set_checked(self.controls.ttl_normalize, self.ttl_normalize);
+            set_text(self.controls.portal_code, &self.voucher_code.clone());
+            set_checked(
+                self.controls.portal_monitor,
+                self.portal_monitor_enabled,
+            );
+            set_checked(
+                self.controls.portal_auto_login,
+                self.portal_auto_login_enabled,
+            );
+            set_text(
+                self.controls.portal_status_url,
+                &self.portal_status_url.clone(),
+            );
+            set_text(
+                self.controls.portal_login_url,
+                &self.portal_login_url.clone(),
+            );
             set_checked(self.controls.show_password, self.show_password);
             for label in ["Bahasa Indonesia", "English"] {
                 let label_w = wide(label);
@@ -2899,11 +3053,15 @@ impl App {
         y += s(26) + s(2);
         move_window(c.validation, field_x, y, field_w, s(18), true);
         y += s(18) + s(2);
+        // Upstream + bahasa satu baris: ruang dialog dipakai
+        // baris portal voucher di bawah tanpa menambah tinggi
+        // melewati layar 1280x800 scaling 125%.
         move_window(c.upstream_label, x, y + s(5), label_w, s(18), true);
-        move_window(c.upstream, field_x, y, field_w, s(120), true);
-        y += s(26) + s(6);
-        move_window(c.language_label, x, y + s(5), label_w, s(18), true);
-        move_window(c.language, field_x, y, s(200), s(80), true);
+        move_window(c.upstream, field_x, y, s(196), s(120), true);
+        move_window(
+            c.language_label, field_x + s(204), y + s(5), s(64), s(18), true,
+        );
+        move_window(c.language, field_x + s(272), y, s(156), s(80), true);
         y += s(26) + s(6);
         move_window(c.gateway_label, x, y + s(5), label_w, s(18), true);
         move_window(c.gateway, field_x, y, s(150), s(26), true);
@@ -2931,6 +3089,22 @@ impl App {
         move_window(c.bandwidth_per_client_unit, field_x + s(100), y + s(5), s(104), s(18), true);
         move_window(c.bandwidth_total, field_x + s(208), y, s(96), s(26), true);
         move_window(c.bandwidth_total_unit, field_x + s(308), y + s(5), s(120), s(18), true);
+        y += s(26) + s(6);
+        move_window(c.portal_code_label, x, y + s(5), label_w, s(18), true);
+        move_window(c.portal_code, field_x, y, s(170), s(26), true);
+        move_window(
+            c.portal_monitor, field_x + s(178), y, s(110), s(26), true,
+        );
+        move_window(
+            c.portal_auto_login, field_x + s(292), y,
+            field_w - s(292), s(26), true,
+        );
+        y += s(26) + s(6);
+        move_window(c.portal_status_label, x, y + s(5), label_w, s(18), true);
+        move_window(c.portal_status_url, field_x, y, field_w, s(26), true);
+        y += s(26) + s(6);
+        move_window(c.portal_login_label, x, y + s(5), label_w, s(18), true);
+        move_window(c.portal_login_url, field_x, y, field_w, s(26), true);
         y += s(26) + s(8);
         move_window(c.separator_form, x, y + s(4), w, s(2), true);
         y += s(10);
@@ -3087,6 +3261,16 @@ impl App {
                 status_lines.push(format!("Upstream: {upstream}, {sharing}."));
             }
         }
+        if self.snapshot.portal_monitor_enabled {
+            status_lines.push(
+                match self.snapshot.portal_logged_in {
+                    Some(true) => self.t().portal_status_active,
+                    Some(false) => self.t().portal_status_logged_out,
+                    None => self.t().portal_status_unknown,
+                }
+                .to_string(),
+            );
+        }
         if let Some((_, busy)) = self.busy {
             status_lines.push(busy.to_string());
         }
@@ -3153,7 +3337,7 @@ impl App {
         // diperbarui -> sel yang sama ditulis ulang tanpa henti
         // -> stack overflow c00000fd, app tertutup sendiri
         // beberapa detik sesudah klien terhubung + traffic
-        // berubah (WER laptop uji 06:24, ntdll). EN_CHANGE/
+        // berubah (WER laptop uji 31 Des 06:24, ntdll). EN_CHANGE/
         // CBN_SELCHANGE sudah dijaga is_updating; refresh
         // bersarang sekarang ditolak di pintu yang sama.
         if is_updating() {
@@ -3570,6 +3754,10 @@ impl App {
         set_checked(c.auto_reboot, self.auto_reboot);
         set_checked(c.auto_fair, self.bandwidth_auto_fair);
         set_checked(c.ttl_normalize, self.ttl_normalize);
+        set_checked(c.portal_monitor, self.portal_monitor_enabled);
+        set_checked(c.portal_auto_login, self.portal_auto_login_enabled);
+        // Login otomatis hanya bermakna selagi pantau nyala.
+        set_enabled(c.portal_auto_login, self.portal_monitor_enabled);
         // Limit hanya ditegakkan NAT Mode Router; di Mode ICS
         // kontrolnya mati supaya tidak menjanjikan limit palsu.
         let bandwidth_enabled = self.mode == Mode::Router;
@@ -3642,6 +3830,11 @@ impl App {
         set_text(c.bandwidth_total_unit, t.bandwidth_total);
         set_text(c.auto_fair, t.auto_fair);
         set_text(c.ttl_normalize, t.ttl_normalize);
+        set_text(c.portal_code_label, t.portal_code);
+        set_text(c.portal_monitor, t.portal_monitor);
+        set_text(c.portal_auto_login, t.portal_auto_login);
+        set_text(c.portal_status_label, t.portal_status_url);
+        set_text(c.portal_login_label, t.portal_login_url);
         set_text(c.dns_label, t.dns_label);
         set_text(c.dns_note, t.dns_note);
         set_text(c.schedule_enabled, t.schedule_enabled);
@@ -3924,6 +4117,19 @@ impl App {
                 self.local_error = None;
                 // save_config mengirim ApplyConfig: service/
                 // legacy menerapkan TTL ke NAT hidup seketika.
+                self.save_config();
+                self.refresh_ui();
+            }
+            (IDC_PORTAL_MONITOR, BN_CLICKED)
+            | (IDC_PORTAL_AUTO_LOGIN, BN_CLICKED) => {
+                self.portal_monitor_enabled =
+                    is_checked(self.controls.portal_monitor);
+                self.portal_auto_login_enabled =
+                    is_checked(self.controls.portal_auto_login);
+                self.sync_form_from_controls();
+                self.local_error = None;
+                // ApplyConfig dari save_config menerapkan portal
+                // ke service hidup + cek pertama tick berikutnya.
                 self.save_config();
                 self.refresh_ui();
             }

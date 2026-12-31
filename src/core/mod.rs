@@ -12,6 +12,7 @@ pub mod i18n;
 pub mod hotspot;
 #[allow(dead_code)]
 pub mod state;
+pub mod portal;
 pub mod qr;
 pub mod router;
 pub mod schedule;

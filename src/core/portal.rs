@@ -1,0 +1,720 @@
+//! Pantau + login otomatis portal voucher MikroTik Hotspot.
+//!
+//! Logika murni (parse halaman status/login, CHAP MD5, HTTP
+//! request/response) teruji di Linux; socket + DPAPI ada di
+//! lapisan Windows/service. Kode voucher TIDAK pernah masuk
+//! log/repo: yang boleh tampil hanya [`mask_code`].
+
+pub const DEFAULT_STATUS_URL: &str = "http://rans.net/status";
+pub const DEFAULT_LOGIN_URL: &str = "http://rans.net/login";
+/// Jarak cek status portal. Logout voucher terdeteksi maks
+/// semenit; lebih rapat hanya membebani portal + radio tunggal.
+pub const PORTAL_CHECK_SECS: u64 = 60;
+/// Backoff percobaan login gagal: 60, 120, 240, lalu mentok
+/// 300 detik. Portal yang menolak kode tidak boleh dihajar
+/// tiap cek, tapi sesi yang pulih sendiri tetap cepat login.
+pub const LOGIN_BACKOFF_MAX_SECS: u64 = 300;
+
+pub fn login_backoff_secs(failed_attempts: u32) -> u64 {
+    if failed_attempts == 0 {
+        return 0;
+    }
+    let shift = (failed_attempts - 1).min(3);
+    (60u64 << shift).min(LOGIN_BACKOFF_MAX_SECS)
+}
+
+/// Samarkan kode voucher untuk log/status: dua karakter awal
+/// + akhir saja, cukup untuk memastikan kode yang terbaca
+/// sama dengan yang diisi user tanpa membocorkannya.
+pub fn mask_code(code: &str) -> String {
+    let chars: Vec<char> = code.trim().chars().collect();
+    match chars.len() {
+        0 => "(kosong)".to_string(),
+        1..=4 => "***".to_string(),
+        n => format!("{}{}***{}{}", chars[0], chars[1], chars[n - 2], chars[n - 1]),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalStatus {
+    /// Sesi aktif. Username dari sapaan "Hi, <kode>" halaman
+    /// status MikroTik bila terbaca.
+    LoggedIn { username: Option<String> },
+    /// Halaman login / form username-password tampil.
+    LoggedOut,
+    /// Halaman tidak dikenali (portal lain, error, kosong).
+    Unknown,
+}
+
+/// Buang tag HTML + decode entitas dasar, rapikan whitespace.
+/// Parser penuh tidak perlu: yang dicari sapaan + penanda form.
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            '&' if !in_tag => {
+                let mut entity = String::new();
+                for next in chars.by_ref() {
+                    if next == ';' || entity.len() > 8 {
+                        break;
+                    }
+                    entity.push(next);
+                }
+                out.push(match entity.as_str() {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "nbsp" => ' ',
+                    _ => ' ',
+                });
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Username dari sapaan status MikroTik: "Hi, <kode>!" (kode
+/// voucher user ada persis sesudah kata Hi). Token pertama
+/// sesudah Hi yang bukan kata umum halaman status.
+fn parse_hi_username(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find("hi") {
+        let start = search_from + pos;
+        // "hi" harus kata utuh, bukan potongan kata lain.
+        let before_ok = start == 0
+            || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let after = start + 2;
+        let after_ok = after >= lower.len()
+            || !lower.as_bytes()[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            let rest = text[after..].trim_start_matches([',', ':', ' ']);
+            if let Some(token) = rest.split_whitespace().next() {
+                let token = token.trim_matches(|c: char| {
+                    matches!(c, '!' | '.' | ',' | ':' | ';' | '(' | ')')
+                });
+                let generic = [
+                    "there", "user", "guest", "welcome", "you", "your",
+                ];
+                if !token.is_empty()
+                    && !generic.contains(&token.to_lowercase().as_str())
+                {
+                    return Some(token.to_string());
+                }
+            }
+        }
+        search_from = after;
+    }
+    None
+}
+
+/// Klasifikasi halaman status/login MikroTik. Urutan penting:
+/// sapaan Hi menang (status aktif), form login sesudahnya
+/// (logout), penanda "logged in"/logout+uptime terakhir.
+pub fn parse_status(html: &str) -> PortalStatus {
+    let text = strip_tags(html);
+    let lower = text.to_lowercase();
+    let html_lower = html.to_lowercase();
+    if let Some(username) = parse_hi_username(&text) {
+        // Sapaan saja belum cukup bila halaman yang sama adalah
+        // form login (mis. teks sambutan "Hi, guest" sudah
+        // disaring generic); form + sapaan kode = status aktif
+        // MikroTik memang tidak memuat form password.
+        let has_password_field = html_lower.contains("type=\"password\"")
+            || html_lower.contains("type='password'")
+            || html_lower.contains("name=\"password\"")
+            || html_lower.contains("name='password'");
+        if !has_password_field {
+            return PortalStatus::LoggedIn {
+                username: Some(username),
+            };
+        }
+    }
+    let has_login_form = (html_lower.contains("name=\"username\"")
+        || html_lower.contains("name='username'"))
+        && (html_lower.contains("name=\"password\"")
+            || html_lower.contains("name='password'"));
+    if has_login_form
+        || lower.contains("please log in")
+        || lower.contains("please login")
+        || lower.contains("you are not logged in")
+    {
+        return PortalStatus::LoggedOut;
+    }
+    if lower.contains("you are logged in")
+        || (lower.contains("uptime")
+            && (html_lower.contains("logout") || lower.contains("log out")))
+    {
+        return PortalStatus::LoggedIn { username: None };
+    }
+    PortalStatus::Unknown
+}
+
+/// Challenge CHAP MikroTik dari halaman login: JS
+/// `hexMD5('\xNN...' + document.login.password.value + '\xNN...')`
+/// dengan byte pertama = chap-id, sisanya challenge; atau
+/// variabel `chapId`/`chapChallenge` gaya baru. Mengembalikan
+/// (chap_id, challenge).
+pub fn parse_chap(html: &str) -> Option<(u8, Vec<u8>)> {
+    if let Some(pos) = html.find("hexMD5(") {
+        let rest = &html[pos + "hexMD5(".len()..];
+        let (first, consumed) = parse_js_string(rest.trim_start())?;
+        if first.is_empty() {
+            return None;
+        }
+        // String kedua sesudah password.value adalah challenge
+        // bila chap-id dan challenge dipisah (gaya lama MikroTik
+        // menggabungkan: id di string pertama sebelum password,
+        // challenge di string kedua sesudahnya).
+        let after = &rest.trim_start()[consumed..];
+        if let Some(second_pos) = after.find(['\'', '"']) {
+            if let Some((second, _)) = parse_js_string(&after[second_pos..]) {
+                if !second.is_empty() && first.len() <= 2 {
+                    return Some((first[0], second));
+                }
+            }
+        }
+        if first.len() > 1 {
+            return Some((first[0], first[1..].to_vec()));
+        }
+        return None;
+    }
+    let id = js_var_string(html, "chapId")?;
+    let challenge = js_var_string(html, "chapChallenge")?;
+    if id.is_empty() || challenge.is_empty() {
+        return None;
+    }
+    Some((id[0], challenge))
+}
+
+fn js_var_string(html: &str, name: &str) -> Option<Vec<u8>> {
+    let pos = html.find(name)?;
+    let rest = &html[pos + name.len()..];
+    let eq = rest.find('=')?;
+    let rest = rest[eq + 1..].trim_start();
+    parse_js_string(rest).map(|(bytes, _)| bytes)
+}
+
+/// Parse literal string JS ('...' atau "...") dengan escape
+/// oktal `\ooo`, hex `\xhh`, dan escape satu karakter.
+/// Mengembalikan byte mentah + panjang literal yang dikonsumsi.
+fn parse_js_string(s: &str) -> Option<(Vec<u8>, usize)> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b == quote => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'x' | b'X' => {
+                        let hex = s.get(i + 1..i + 3)?;
+                        out.push(u8::from_str_radix(hex, 16).ok()?);
+                        i += 3;
+                    }
+                    b'0'..=b'7' => {
+                        let mut value = (esc - b'0') as u32;
+                        let mut digits = 1;
+                        while digits < 3 {
+                            match bytes.get(i + digits) {
+                                Some(d @ b'0'..=b'7') => {
+                                    value = value * 8 + (*d - b'0') as u32;
+                                    digits += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        out.push(value as u8);
+                        i += digits;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        i += 1;
+                    }
+                    other => {
+                        out.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// MD5 murni (RFC 1321) untuk CHAP MikroTik. Dependensi kripto
+/// penuh tidak sepadan untuk satu hash warisan portal.
+pub fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+        0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+        0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+        0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+        0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+        0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// Password CHAP MikroTik: hexMD5(chap-id || password || challenge).
+pub fn chap_password(chap_id: u8, password: &str, challenge: &[u8]) -> String {
+    let mut data = Vec::with_capacity(1 + password.len() + challenge.len());
+    data.push(chap_id);
+    data.extend_from_slice(password.as_bytes());
+    data.extend_from_slice(challenge);
+    md5_hex(&data)
+}
+
+pub fn form_urlencode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Body POST login MikroTik. Username = password = kode
+/// voucher (pola voucher member); CHAP mengganti password
+/// dengan hash bila challenge ada di halaman login.
+pub fn login_body(code: &str, chap: Option<(u8, &[u8])>) -> String {
+    let password = match chap {
+        Some((id, challenge)) => chap_password(id, code, challenge),
+        None => code.to_string(),
+    };
+    format!(
+        "username={}&password={}&dst=&popup=true",
+        form_urlencode(code),
+        form_urlencode(&password)
+    )
+}
+
+/// URL HTTP portal yang sudah diurai. HTTPS sengaja ditolak:
+/// portal MikroTik lokal HTTP, dan klien TLS penuh tidak
+/// sepadan; URL https akan gagal jelas di validasi, bukan
+/// diam-diam downgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalUrl {
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl PortalUrl {
+    pub fn host_header(&self) -> String {
+        if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+pub fn parse_portal_url(url: &str) -> Result<PortalUrl, String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("URL portal harus http://, bukan {url}"))?;
+    if rest.contains('@') || rest.contains('#') {
+        return Err(format!("URL portal tidak boleh memuat kredensial/fragment: {url}"));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("URL portal tanpa host: {url}"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| format!("port URL portal tidak valid: {url}"))?;
+            (host.to_string(), port)
+        }
+        _ => (authority.to_string(), 80),
+    };
+    if host.chars().any(|c| c.is_whitespace()) {
+        return Err(format!("host URL portal tidak valid: {url}"));
+    }
+    Ok(PortalUrl {
+        host,
+        port,
+        path: if path.is_empty() { "/".into() } else { path.into() },
+    })
+}
+
+/// Selesaikan Location redirect relatif terhadap URL asal.
+pub fn resolve_redirect(base: &PortalUrl, location: &str) -> Result<PortalUrl, String> {
+    let location = location.trim();
+    if location.starts_with("http://") {
+        return parse_portal_url(location);
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        return Ok(PortalUrl {
+            host: base.host.clone(),
+            port: base.port,
+            path: format!("/{path}"),
+        });
+    }
+    // Relatif terhadap folder path asal.
+    let dir = match base.path.rfind('/') {
+        Some(pos) => &base.path[..=pos],
+        None => "/",
+    };
+    Ok(PortalUrl {
+        host: base.host.clone(),
+        port: base.port,
+        path: format!("{dir}{location}"),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub location: Option<String>,
+    pub cookies: Vec<String>,
+    pub body: String,
+}
+
+/// Parse respons HTTP/1.x mentah (dibaca sampai EOF, request
+/// memakai Connection: close). Body chunked didecode; charset
+/// dianggap UTF-8 lossy (halaman MikroTik ASCII).
+pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let split = find_subslice(raw, b"\r\n\r\n")
+        .ok_or_else(|| "respons HTTP tanpa akhir header".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("status HTTP tidak terbaca: {status_line}"))?;
+    let mut location = None;
+    let mut cookies = Vec::new();
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim().to_lowercase().as_str() {
+            "location" => location = Some(value.to_string()),
+            "set-cookie" => {
+                if let Some(pair) = value.split(';').next() {
+                    let pair = pair.trim();
+                    if pair.contains('=') {
+                        cookies.push(pair.to_string());
+                    }
+                }
+            }
+            "transfer-encoding" => {
+                chunked = value.to_lowercase().contains("chunked");
+            }
+            _ => {}
+        }
+    }
+    let body_bytes = &raw[split + 4..];
+    let decoded = if chunked {
+        decode_chunked(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+    Ok(HttpResponse {
+        status,
+        location,
+        cookies,
+        body: String::from_utf8_lossy(&decoded).into_owned(),
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let Some(line_end) = find_subslice(rest, b"\r\n") else {
+            break;
+        };
+        let size_text = String::from_utf8_lossy(&rest[..line_end]);
+        let size = usize::from_str_radix(
+            size_text.split(';').next().unwrap_or("").trim(),
+            16,
+        )
+        .unwrap_or(0);
+        rest = &rest[line_end + 2..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        if rest.starts_with(b"\r\n") {
+            rest = &rest[2..];
+        }
+    }
+    out
+}
+
+/// Hex untuk blob DPAPI di config.json (tanpa dependensi base64).
+pub fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_never_shows_full_code() {
+        assert_eq!(mask_code(""), "(kosong)");
+        assert_eq!(mask_code("abcd"), "***");
+        assert_eq!(mask_code("abcdef"), "ab***ef");
+        assert!(!mask_code("rahasia123").contains("hasia"));
+    }
+
+    #[test]
+    fn status_hi_username_logged_in() {
+        let html = "<html><body><h1>Hi, voucher42!</h1>\
+            <p>Uptime: 1h</p><a href=\"logout\">log out</a></body></html>";
+        assert_eq!(
+            parse_status(html),
+            PortalStatus::LoggedIn {
+                username: Some("voucher42".into())
+            }
+        );
+        // Sapaan generik + form = logout, bukan kode.
+        let html = "<p>Hi, guest</p><form><input name=\"username\">\
+            <input name=\"password\" type=\"password\"></form>";
+        assert_eq!(parse_status(html), PortalStatus::LoggedOut);
+    }
+
+    #[test]
+    fn status_login_form_and_redirect_page() {
+        let form = "<form name=\"login\" action=\"login\" method=\"post\">\
+            <input name=\"username\"><input name=\"password\" type=\"password\"></form>";
+        assert_eq!(parse_status(form), PortalStatus::LoggedOut);
+        let logged = "<h1>You are logged in</h1><a href=\"status\">here</a>";
+        assert_eq!(
+            parse_status(logged),
+            PortalStatus::LoggedIn { username: None }
+        );
+        assert_eq!(parse_status("<p>halo</p>"), PortalStatus::Unknown);
+        assert_eq!(parse_status(""), PortalStatus::Unknown);
+    }
+
+    #[test]
+    fn chap_octal_and_hex_escapes() {
+        // Gaya MikroTik lama: id + challenge terpisah string.
+        let html = r"document.sendin.password.value = hexMD5('\001' + document.login.password.value + '\002\003\004');";
+        assert_eq!(parse_chap(html), Some((1, vec![2, 3, 4])));
+        // Gabungan satu string sebelum password.
+        let html = r"hexMD5('\x05\x06\x07' + document.login.password.value + '')";
+        assert_eq!(parse_chap(html), Some((5, vec![6, 7])));
+        // Variabel gaya baru.
+        let html = r"var chapId = '\x09'; var chapChallenge = '\x0a\x0b';";
+        assert_eq!(parse_chap(html), Some((9, vec![10, 11])));
+        assert_eq!(parse_chap("<p>tanpa chap</p>"), None);
+    }
+
+    #[test]
+    fn md5_rfc_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"The quick brown fox jumps over the lazy dog"),
+            "9e107d9d372bb6826bd81d3542a419d6"
+        );
+        // Lintas blok 64 byte.
+        assert_eq!(
+            md5_hex(&[b'a'; 100]),
+            "36a92cc94a9e0fa21f625f8bfb007adf"
+        );
+    }
+
+    #[test]
+    fn login_body_plain_and_chap() {
+        assert_eq!(
+            login_body("kode 1", None),
+            "username=kode+1&password=kode+1&dst=&popup=true"
+        );
+        let body = login_body("kode", Some((1, &[2, 3])));
+        assert!(body.starts_with("username=kode&password="));
+        assert!(!body.contains("password=kode&"));
+        assert_eq!(
+            chap_password(1, "kode", &[2, 3]),
+            md5_hex(&[1, b'k', b'o', b'd', b'e', 2, 3])
+        );
+    }
+
+    #[test]
+    fn url_parse_and_redirect() {
+        let url = parse_portal_url(DEFAULT_STATUS_URL).unwrap();
+        assert_eq!(url.host, "rans.net");
+        assert_eq!(url.port, 80);
+        assert_eq!(url.path, "/status");
+        assert_eq!(url.host_header(), "rans.net");
+        let url = parse_portal_url("http://10.10.0.1:8080/login?x=1").unwrap();
+        assert_eq!(url.authority(), "10.10.0.1:8080");
+        assert!(parse_portal_url("https://rans.net/status").is_err());
+        assert!(parse_portal_url("http://user@rans.net/").is_err());
+        assert!(parse_portal_url("rans.net/status").is_err());
+        let base = parse_portal_url("http://rans.net/login").unwrap();
+        assert_eq!(
+            resolve_redirect(&base, "/status").unwrap().path,
+            "/status"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "status").unwrap().path,
+            "/status"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "http://RANS.NET/status")
+                .unwrap()
+                .host,
+            "RANS.NET"
+        );
+    }
+
+    #[test]
+    fn http_response_chunked_cookies_location() {
+        let raw = b"HTTP/1.1 302 Found\r\nLocation: /status\r\n\
+            Set-Cookie: session=abc; Path=/\r\n\
+            Transfer-Encoding: chunked\r\n\r\n\
+            5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let resp = parse_http_response(raw).unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.location.as_deref(), Some("/status"));
+        assert_eq!(resp.cookies, vec!["session=abc"]);
+        assert_eq!(resp.body, "hello world");
+        assert!(parse_http_response(b"bukan http").is_err());
+    }
+
+    #[test]
+    fn hex_round_trip_and_backoff() {
+        assert_eq!(hex_encode(&[0xde, 0xad]), "dead");
+        assert_eq!(hex_decode("dead"), Some(vec![0xde, 0xad]));
+        assert_eq!(hex_decode("dea"), None);
+        assert_eq!(hex_decode("zz"), None);
+        assert_eq!(login_backoff_secs(0), 0);
+        assert_eq!(login_backoff_secs(1), 60);
+        assert_eq!(login_backoff_secs(2), 120);
+        assert_eq!(login_backoff_secs(9), LOGIN_BACKOFF_MAX_SECS);
+    }
+}

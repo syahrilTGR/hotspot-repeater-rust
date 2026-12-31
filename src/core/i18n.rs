@@ -88,6 +88,20 @@ pub struct Strings {
     pub upstream_notify_reboot: &'static str,
     pub upstream_notify_reboot_scheduled: &'static str,
     pub upstream_notify_reboot_held: &'static str,
+    pub portal_code: &'static str,
+    pub portal_monitor: &'static str,
+    pub portal_auto_login: &'static str,
+    pub portal_status_url: &'static str,
+    pub portal_login_url: &'static str,
+    pub portal_notify_logged_out: &'static str,
+    pub portal_notify_logged_out_body: &'static str,
+    pub portal_notify_recovered: &'static str,
+    pub portal_notify_recovered_body: &'static str,
+    pub portal_notify_failed: &'static str,
+    pub portal_notify_failed_body: &'static str,
+    pub portal_status_active: &'static str,
+    pub portal_status_logged_out: &'static str,
+    pub portal_status_unknown: &'static str,
     pub tray_open: &'static str,
     pub tray_quit: &'static str,
 }
@@ -175,6 +189,20 @@ pub fn strings(lang: Language) -> Strings {
             upstream_notify_reboot: "Hotspot Repeater Rust: upstream putus lama",
             upstream_notify_reboot_scheduled: "Reboot otomatis dalam 30 detik untuk memulihkan Wi-Fi. Batalkan dengan shutdown /a.",
             upstream_notify_reboot_held: "Reboot otomatis tidak dijalankan (pengaturan/cooldown/anti-loop). Hotspot tetap nyala dan upstream terus dicoba lagi.",
+            portal_code: "Kode voucher:",
+            portal_monitor: "Pantau",
+            portal_auto_login: "Login otomatis",
+            portal_status_url: "URL status:",
+            portal_login_url: "URL login:",
+            portal_notify_logged_out: "Hotspot Repeater Rust: sesi voucher logout",
+            portal_notify_logged_out_body: "Logout terdeteksi dari halaman status portal. Login otomatis dicoba bila kode voucher terisi.",
+            portal_notify_recovered: "Hotspot Repeater Rust: sesi voucher aktif lagi",
+            portal_notify_recovered_body: "Sesi voucher aktif kembali; internet keluarga jalan lagi.",
+            portal_notify_failed: "Hotspot Repeater Rust: login voucher gagal",
+            portal_notify_failed_body: "Login otomatis belum berhasil; dicoba lagi berkala dengan jeda. Periksa kode voucher di Pengaturan.",
+            portal_status_active: "Portal voucher: sesi aktif.",
+            portal_status_logged_out: "Portal voucher: sesi logout.",
+            portal_status_unknown: "Portal voucher: status belum terbaca.",
             tray_open: "Buka",
             tray_quit: "Keluar",
         },
@@ -259,6 +287,20 @@ pub fn strings(lang: Language) -> Strings {
             upstream_notify_reboot: "Hotspot Repeater Rust: upstream down for a long time",
             upstream_notify_reboot_scheduled: "Auto-reboot in 30 seconds to recover Wi-Fi. Cancel with shutdown /a.",
             upstream_notify_reboot_held: "Auto-reboot was not run (settings/cooldown/anti-loop). The hotspot stays on and upstream keeps being retried.",
+            portal_code: "Voucher code:",
+            portal_monitor: "Monitor",
+            portal_auto_login: "Auto login",
+            portal_status_url: "Status URL:",
+            portal_login_url: "Login URL:",
+            portal_notify_logged_out: "Hotspot Repeater Rust: voucher session logged out",
+            portal_notify_logged_out_body: "Logout detected from the portal status page. Auto login is attempted when a voucher code is set.",
+            portal_notify_recovered: "Hotspot Repeater Rust: voucher session active again",
+            portal_notify_recovered_body: "The voucher session is active again; family internet is back.",
+            portal_notify_failed: "Hotspot Repeater Rust: voucher login failed",
+            portal_notify_failed_body: "Auto login has not succeeded yet; retrying periodically with backoff. Check the voucher code in Settings.",
+            portal_status_active: "Voucher portal: session active.",
+            portal_status_logged_out: "Voucher portal: session logged out.",
+            portal_status_unknown: "Voucher portal: status not read yet.",
             tray_open: "Open",
             tray_quit: "Quit",
         },
@@ -309,5 +351,9 @@ mod tests {
         assert_ne!(id.upstream_notify_recovered, en.upstream_notify_recovered);
         assert!(id.upstream_notify_reboot_scheduled.contains("shutdown /a"));
         assert!(en.upstream_notify_reboot_scheduled.contains("shutdown /a"));
+        assert_ne!(id.portal_code, en.portal_code);
+        assert_ne!(id.portal_monitor, en.portal_monitor);
+        assert_ne!(id.portal_auto_login, en.portal_auto_login);
+        assert_ne!(id.portal_notify_logged_out, en.portal_notify_logged_out);
     }
 }

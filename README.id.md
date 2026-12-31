@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.2.0-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.2.1-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -85,6 +85,15 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   DHCP, lease, dan DNS yang dibagikan ke klien.
 - **Anti-sleep + WLAN power saving mati** selama hotspot aktif
   (keduanya opsional).
+- **Pantau portal voucher + login otomatis (MikroTik)** — service
+  mengecek halaman status portal tiap 60 detik (default
+  `http://rans.net/status`, bisa diubah di Pengaturan bersama URL
+  login). Logout terdeteksi dari halaman status, dinotifikasi ke tray,
+  dan — bila toggle **Login otomatis** yang terpisah nyala — login
+  ulang otomatis (username = password = kode voucher, CHAP MD5 bila
+  portal mengirim challenge, diverifikasi ke halaman status, retry
+  dengan backoff). Kode voucher disimpan terenkripsi DPAPI (machine
+  scope), tidak pernah plaintext, dan di log hanya tampil tersamar.
 - **Watchdog upstream** — probe gateway/DNS tiap 30 detik, putus
   dinyatakan sesudah ~90 detik, reconnect profil WiFi tersimpan yang
   sama (tidak menyentuh sesi voucher/captive portal), NAT diperbarui

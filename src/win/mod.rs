@@ -22,6 +22,8 @@ pub mod power;
 #[cfg(windows)]
 pub mod control;
 #[cfg(windows)]
+pub mod dpapi;
+#[cfg(windows)]
 pub mod scm;
 
 // Re-export adalah permukaan API untuk GUI Task 5; sebagian belum
@@ -47,6 +49,8 @@ pub use tray::{spawn_tray, TrayEvent, TrayHandle};
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use router::RouterRuntime;
+#[cfg(windows)]
+pub use dpapi::{decrypt_voucher_code, encrypt_voucher_code};
 #[cfg(windows)]
 pub use power::{disable_wlan_power_saving, AntiSleepGuard};
 
@@ -248,7 +252,7 @@ pub fn is_hosted_virtual_adapter(name: &str, description: &str) -> bool {
 }
 
 /// Jenis objek COM di dalam VARIANT hasil enumerasi ICS
-/// (`EnumEveryConnection` lewat IEnumVARIANT). Di lapangan
+/// (`EnumEveryConnection` lewat IEnumVARIANT). Di lapangan laptop uji
 /// itemnya VT_UNKNOWN, bukan VT_DISPATCH: mengambil IDispatch dari
 /// VARIANT itu gagal TYPE_E_TYPEMISMATCH (0x80028CA0) dan Start
 /// mati di tahap ICS. Keduanya sah dan sama-sama bisa di-QueryInterface
@@ -1112,7 +1116,7 @@ mod tests {
 
     #[test]
     fn variant_object_kind_accepts_unknown_and_dispatch() {
-        // VT_UNKNOWN dari EnumEveryConnection di lapangan:
+        // VT_UNKNOWN dari EnumEveryConnection di lapangan laptop uji:
         // jalur IUnknown, bukan IDispatch (0x80028CA0 bila dipaksa).
         assert_eq!(variant_object_kind(13), VariantObjectKind::Unknown);
         assert_eq!(variant_object_kind(9), VariantObjectKind::Dispatch);
