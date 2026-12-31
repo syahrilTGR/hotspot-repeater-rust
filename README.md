@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.2.4-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.2.5-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -97,7 +97,7 @@ old hardware with old GPU drivers.
 - **Upstream watchdog** — probes the gateway/DNS every 30 s, declares
   an outage after ~90 s, reconnects the same saved WiFi profile (never
   touches the voucher/captive-portal session), updates NAT if the
-  upstream IP changes, and can reboot as a last resort after ~10 min
+  upstream IP changes, and can reboot as a last resort after ~3 min
   with anti-loop cooldown.
 - **Self-recovery** — an orphaned radio (Started with no runtime) or a
   dead runtime thread is recovered automatically with a clean

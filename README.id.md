@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.2.4-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.2.5-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -101,7 +101,7 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   dinyatakan sesudah ~90 detik, reconnect profil WiFi tersimpan yang
   sama (tidak menyentuh sesi voucher/captive portal), NAT diperbarui
   bila IP upstream berubah, dan reboot sebagai jalan terakhir sesudah
-  ~10 menit dengan cooldown anti-loop.
+  ~3 menit dengan cooldown anti-loop.
 - **Pemulihan otomatis** — radio yatim (Started tanpa runtime) atau
   thread runtime mati dipulihkan Stop+Start bersih; Start/Stop
   terkunci selama pemulihan berjalan.

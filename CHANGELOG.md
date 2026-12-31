@@ -4,6 +4,15 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.2.5] - 2026-12-31
+
+### Diubah
+
+- Ambang reboot otomatis watchdog upstream turun dari
+  ~10 menit menjadi total ~3 menit putus (deklarasi
+  ~90 detik + 3 cek 30 detik + hitung mundur shutdown
+  30 detik). Cooldown anti-loop 6 jam tidak berubah.
+
 ## [0.2.4] - 2026-12-31
 
 ### Diubah

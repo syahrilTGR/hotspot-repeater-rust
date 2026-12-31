@@ -17,10 +17,11 @@ pub const FAIL_THRESHOLD: u32 = 3;
 pub const RECONNECT_EVERY_CHECKS: u32 = 2;
 /// Eskalasi terakhir (izin Syahril): reboot otomatis sesudah
 /// upstream dinyatakan putus selama sekian cek beruntun tanpa
-/// pulih (20 cek x 30 detik = 10 menit, ~10 percobaan
-/// reconnect/asosiasi ulang gagal). Kejadian 31 Des membuktikan
-/// reboot memulihkan driver Wi-Fi yang menggantung.
-pub const REBOOT_AFTER_DOWN_CHECKS: u32 = 20;
+/// pulih. Ambang total ~3 menit putus: deklarasi ~90 detik
+/// (FAIL_THRESHOLD) + 3 cek x 30 detik di sini, lalu hitung
+/// mundur shutdown 30 detik. Reboot memulihkan driver Wi-Fi
+/// yang menggantung.
+pub const REBOOT_AFTER_DOWN_CHECKS: u32 = 3;
 /// Cooldown anti-loop: minimal jarak antar reboot otomatis.
 /// Upstream yang memang mati (voucher habis) tidak boleh
 /// membuat laptop reboot berulang-ulang.
@@ -130,7 +131,7 @@ impl UpstreamNotifyTracker {
     /// dan menembus debounce flap: reboot yang benar-benar
     /// terjadwal tidak boleh senyap hanya karena link sempat
     /// flap beberapa menit sebelumnya, dan ambangnya sendiri
-    /// (10 menit putus beruntun) sudah anti-spam.
+    /// (~3 menit putus beruntun) sudah anti-spam.
     pub fn on_reboot_escalation(
         &mut self,
         enabled: bool,
@@ -321,8 +322,10 @@ mod tests {
         // tiap RECONNECT_EVERY_CHECKS cek gagal.
         assert_eq!(w.observe(false), WatchdogAction::None);
         assert_eq!(w.observe(false), WatchdogAction::Reconnect);
+        // Cek ke-3 sesudah deklarasi = ambang reboot ~3 menit
+        // total putus; eskalasi mendahului reconnect berikutnya.
+        assert_eq!(w.observe(false), WatchdogAction::RebootDue);
         assert_eq!(w.observe(false), WatchdogAction::None);
-        assert_eq!(w.observe(false), WatchdogAction::Reconnect);
     }
 
     #[test]
@@ -363,6 +366,10 @@ mod tests {
 
     #[test]
     fn reboot_due_once_after_down_threshold() {
+        // Ambang total ~3 menit putus (deklarasi
+        // FAIL_THRESHOLD cek + REBOOT_AFTER_DOWN_CHECKS cek,
+        // cek tiap 30 detik, + shutdown 30 detik).
+        assert_eq!(REBOOT_AFTER_DOWN_CHECKS, 3);
         let mut w = Watchdog::default();
         for _ in 0..FAIL_THRESHOLD {
             w.observe(false);
@@ -453,7 +460,7 @@ mod tests {
         assert!(t.on_declared_down(0, true, false).is_some());
         assert_eq!(t.on_recovered(true), Some(UpstreamNotification::Recovered));
         // Episode flap: putus ditekan, tapi eskalasi reboot
-        // 10 menit kemudian tetap dilaporkan, sekali saja.
+        // Eskalasi reboot kemudian tetap dilaporkan, sekali saja.
         assert_eq!(t.on_declared_down(120, true, false), None);
         assert_eq!(
             t.on_reboot_escalation(true, false),
