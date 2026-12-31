@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.2.3-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.2.4-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 

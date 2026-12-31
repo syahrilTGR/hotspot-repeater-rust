@@ -4,6 +4,15 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.2.4] - 2026-12-31
+
+### Diubah
+
+- Input tanggal Dari/Sampai rentang Custom dialog Riwayat
+  memakai DateTimePicker Windows (pop-up kalender), bukan
+  ketikan manual. Default seminggu terakhir, pilihan user
+  dipertahankan selama dialog hidup.
+
 ## [0.2.3] - 2026-12-31
 
 ### Diubah

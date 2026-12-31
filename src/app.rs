@@ -40,7 +40,9 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, GetLastError, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, DrawTextW, GetDC, GetSysColor, GetSysColorBrush, InvalidateRect,
     RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
@@ -54,6 +56,7 @@ use windows::Win32::UI::Controls::{
     LVIF_TEXT, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVIS_FOCUSED, LVIS_SELECTED, LVNI_SELECTED,
+    DTM_GETSYSTEMTIME, DTM_SETSYSTEMTIME, ICC_DATE_CLASSES,
     LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT,
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, ICC_LISTVIEW_CLASSES,
     INITCOMMONCONTROLSEX,
@@ -1063,6 +1066,8 @@ struct App {
     /// Rentang dialog Riwayat: 0 Hari, 1 Minggu, 2 Bulan,
     /// 3 Custom (tanggal Dari/Sampai).
     history_range: i32,
+    /// Picker tanggal Custom sudah diberi default sekali.
+    history_dates_set: bool,
     controls: Controls,
     controls_created: bool,
     dpi: u32,
@@ -1215,6 +1220,7 @@ impl App {
             settings_hwnd: null_hwnd(),
             history_hwnd: null_hwnd(),
             history_range: 1,
+            history_dates_set: false,
             controls: Controls::new(),
             controls_created: false,
             dpi: 96,
@@ -1473,16 +1479,15 @@ impl App {
     /// yang sudah ter-flush (maks 60 detik tertinggal dari
     /// kolom Hari ini di tabel, yang ikut menghitung pending).
     fn show_usage_history(&mut self) {
-        // Tanggal Custom default seminggu terakhir.
-        let today = local_date();
-        if get_text(self.controls.history_from).trim().is_empty() {
-            set_text(
-                self.controls.history_from,
-                &today.add_days(-6).to_string(),
-            );
-        }
-        if get_text(self.controls.history_to).trim().is_empty() {
-            set_text(self.controls.history_to, &today.to_string());
+        // Tanggal Custom default seminggu terakhir; picker
+        // kalender selalu punya nilai, jadi tetapkan sekali
+        // saat dialog pertama dibuka (pilihan user sesudahnya
+        // dipertahankan).
+        if !self.history_dates_set {
+            let today = local_date();
+            set_picker_date(self.controls.history_from, today.add_days(-6));
+            set_picker_date(self.controls.history_to, today);
+            self.history_dates_set = true;
         }
         self.fill_usage_history();
         let t = self.t();
@@ -1514,12 +1519,8 @@ impl App {
             0 => (today, today),
             2 => (today.add_days(-29), today),
             3 => {
-                let from = LocalDate::parse(
-                    get_text(self.controls.history_from).trim(),
-                );
-                let to = LocalDate::parse(
-                    get_text(self.controls.history_to).trim(),
-                );
+                let from = picker_date(self.controls.history_from);
+                let to = picker_date(self.controls.history_to);
                 match (from, to) {
                     (Some(from), Some(to)) if from <= to => (from, to),
                     _ => {
@@ -2190,6 +2191,51 @@ fn set_text(hwnd: HWND, text: &str) {
     let text_w = wide(text);
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(text_w.as_ptr()));
+    }
+}
+
+/// Baca tanggal DateTimePicker dialog Riwayat (pop-up
+/// kalender, bukan ketikan manual). None bila kontrol
+/// belum terbuat / nilai tidak sah.
+fn picker_date(hwnd: HWND) -> Option<LocalDate> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut st = SYSTEMTIME::default();
+    let ok = unsafe {
+        SendMessageW(
+            hwnd,
+            DTM_GETSYSTEMTIME,
+            None,
+            Some(LPARAM(&mut st as *mut SYSTEMTIME as isize)),
+        )
+    };
+    // GDT_VALID = 0.
+    if ok.0 != 0 {
+        return None;
+    }
+    LocalDate::new(st.wYear as i32, st.wMonth as u32, st.wDay as u32)
+}
+
+/// Tetapkan tanggal DateTimePicker dialog Riwayat.
+fn set_picker_date(hwnd: HWND, date: LocalDate) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let st = SYSTEMTIME {
+        wYear: date.year as u16,
+        wMonth: date.month as u16,
+        wDay: date.day as u16,
+        ..Default::default()
+    };
+    unsafe {
+        // GDT_VALID = 0 di wParam.
+        SendMessageW(
+            hwnd,
+            DTM_SETSYSTEMTIME,
+            Some(WPARAM(0)),
+            Some(LPARAM(&st as *const SYSTEMTIME as isize)),
+        );
     }
 }
 
@@ -3111,7 +3157,7 @@ impl App {
         unsafe {
             let icc = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_LISTVIEW_CLASSES,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES,
             };
             let _ = InitCommonControlsEx(&icc);
         }
@@ -3126,12 +3172,12 @@ impl App {
         c.history_from_label = self.create_history(
             "STATIC", t.history_from, child | SS_NOPREFIX, -1, f)?;
         c.history_from = self.create_history(
-            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32,
+            "SysDateTimePick32", "", child | tab,
             IDC_HISTORY_FROM, f)?;
         c.history_to_label = self.create_history(
             "STATIC", t.history_to, child | SS_NOPREFIX, -1, f)?;
         c.history_to = self.create_history(
-            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32,
+            "SysDateTimePick32", "", child | tab,
             IDC_HISTORY_TO, f)?;
         c.history_apply = self.create_history(
             "BUTTON", t.schedule_set, child | tab, IDC_HISTORY_APPLY, f)?;
@@ -4162,7 +4208,7 @@ impl App {
         let mut y = s(12);
         // Baris rentang ala GlassWire: Hari/Minggu/Bulan/Custom
         // + tanggal Dari/Sampai untuk Custom.
-        let range_w = s(76);
+        let range_w = s(70);
         let gap = s(6);
         move_window(c.history_range_day, x, y, range_w, s(28), true);
         move_window(c.history_range_week, x + (range_w + gap), y, range_w, s(28), true);
@@ -4172,12 +4218,12 @@ impl App {
         let mut fx = x + (range_w + gap) * 4 + s(6);
         move_window(c.history_from_label, fx, y + s(5), s(44), s(18), custom);
         fx += s(46);
-        move_window(c.history_from, fx, y, s(92), s(28), custom);
-        fx += s(96);
+        move_window(c.history_from, fx, y, s(104), s(28), custom);
+        fx += s(108);
         move_window(c.history_to_label, fx, y + s(5), s(52), s(18), custom);
         fx += s(54);
-        move_window(c.history_to, fx, y, s(92), s(28), custom);
-        fx += s(96);
+        move_window(c.history_to, fx, y, s(104), s(28), custom);
+        fx += s(108);
         move_window(c.history_apply, fx, y, s(76), s(28), custom);
         y += s(28) + s(10);
         move_window(c.history_devices_label, x, y, w, s(18), true);
