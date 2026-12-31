@@ -220,6 +220,32 @@ pub fn parse_foreign_arp_entries(
     clients
 }
 
+/// Buang entri ARP subnet asing yang BASI: MAC yang sama sudah
+/// punya lease aktif di subnet benar (IP di dalam `subnet`)
+/// dengan hostname DHCP terbaca di `clients`. Entri asing
+/// seperti itu sisa ARP lama (mis. 137.x masa ICS) sesudah
+/// device pindah ke pool kita; menampilkannya membuat tabel
+/// berisi baris MAC tanpa nama, dan FORCERENEW ke sana tidak
+/// pernah dijawab. Entri asing sungguhan (belum ada lease
+/// benar ber-hostname untuk MAC itu) dipertahankan apa adanya
+/// supaya tetap tampil + dipaksa renew.
+pub fn filter_stale_foreign_clients(
+    foreign: Vec<Client>,
+    clients: &[Client],
+    subnet: Ipv4Subnet,
+) -> Vec<Client> {
+    foreign
+        .into_iter()
+        .filter(|f| {
+            !clients.iter().any(|c| {
+                c.mac == f.mac
+                    && subnet.contains(c.ip)
+                    && c.hostname.as_deref().is_some_and(|h| !h.trim().is_empty())
+            })
+        })
+        .collect()
+}
+
 /// MAC klien yang belum dikenal (untuk notifikasi tray).
 /// Klien blacklist/pause tanpa IP tidak dihitung klien baru.
 pub fn new_client_macs(
@@ -362,6 +388,52 @@ mod tests {
         assert_eq!(foreign.len(), 1);
         assert_eq!(foreign[0].ip, Ipv4Addr::new(192, 168, 137, 50));
         assert_eq!(foreign[0].mac, MAC_A);
+    }
+
+    #[test]
+    fn stale_foreign_hidden_when_mac_has_named_lease_on_subnet() {
+        let subnet = Ipv4Subnet::new(Ipv4Addr::new(192, 168, 50, 0), 24).unwrap();
+        let foreign = vec![
+            Client { ip: Ipv4Addr::new(192, 168, 137, 84), mac: MAC_A, ..Client::default() },
+            Client { ip: Ipv4Addr::new(192, 168, 137, 190), mac: MAC_B, ..Client::default() },
+        ];
+        // MAC_A sudah lease 50.x ber-hostname: entri 137.x-nya
+        // basi, disembunyikan. MAC_B belum: asing sungguhan,
+        // tetap tampil untuk FORCERENEW.
+        let clients = vec![Client {
+            ip: Ipv4Addr::new(192, 168, 50, 10),
+            mac: MAC_A,
+            hostname: Some("Device-1".to_string()),
+            ..Client::default()
+        }];
+        let kept = filter_stale_foreign_clients(foreign, &clients, subnet);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].mac, MAC_B);
+        assert_eq!(kept[0].ip, Ipv4Addr::new(192, 168, 137, 190));
+    }
+
+    #[test]
+    fn foreign_kept_without_named_lease_on_subnet() {
+        let subnet = Ipv4Subnet::new(Ipv4Addr::new(192, 168, 50, 0), 24).unwrap();
+        let foreign = || {
+            vec![Client { ip: Ipv4Addr::new(192, 168, 137, 84), mac: MAC_A, ..Client::default() }]
+        };
+        // IP benar tapi hostname belum terbaca: belum terbukti
+        // lease aktif, entri asing dipertahankan.
+        let no_name = vec![Client {
+            ip: Ipv4Addr::new(192, 168, 50, 10),
+            mac: MAC_A,
+            ..Client::default()
+        }];
+        assert_eq!(filter_stale_foreign_clients(foreign(), &no_name, subnet).len(), 1);
+        // Hostname ada tapi IP masih asing: bukan lease benar.
+        let wrong_subnet = vec![Client {
+            ip: Ipv4Addr::new(192, 168, 137, 84),
+            mac: MAC_A,
+            hostname: Some("Device-1".to_string()),
+            ..Client::default()
+        }];
+        assert_eq!(filter_stale_foreign_clients(foreign(), &wrong_subnet, subnet).len(), 1);
     }
 
 }

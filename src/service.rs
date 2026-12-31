@@ -8,7 +8,8 @@
 //! diinisialisasi di thread pemanggil.
 
 use crate::core::clients::{
-    format_mac, new_client_macs, parse_mac, Client, Ipv4Subnet,
+    filter_stale_foreign_clients, format_mac, new_client_macs, parse_mac, Client,
+    Ipv4Subnet,
 };
 use crate::core::config::{
     backup_config_on_start, BandwidthLimit, Config, DnsMode, Mode,
@@ -3477,6 +3478,9 @@ impl Service {
         // server lain, mis. ICS 137.x) ditampilkan apa adanya
         // + dipaksa renew (FORCERENEW throttle 60 detik/MAC);
         // REQUEST IP asingnya di-NAK lalu DISCOVER ke pool kita.
+        // Pengecualian: entri asing BASI yang MAC-nya sudah
+        // punya lease aktif subnet benar ber-hostname
+        // disembunyikan dan FORCERENEW-nya dihentikan.
         if self.router.is_some() && hotspot_state == Some(2) {
             if let (Some(idx), Some(router)) = (
                 self.persisted.as_ref().and_then(|s| s.hotspot_idx),
@@ -3485,6 +3489,14 @@ impl Service {
                 if let Some(subnet) = Ipv4Subnet::new(router.gateway(), 24) {
                     match arp_foreign_clients(idx, subnet) {
                         Ok(foreign) => {
+                            let foreign =
+                                filter_stale_foreign_clients(foreign, &clients, subnet);
+                            // MAC yang sudah tidak asing lagi tidak
+                            // perlu throttle FORCERENEW tersimpan.
+                            let foreign_macs: std::collections::HashSet<[u8; 6]> =
+                                foreign.iter().map(|f| f.mac).collect();
+                            self.foreign_force_last
+                                .retain(|mac, _| foreign_macs.contains(mac));
                             let now = std::time::Instant::now();
                             for f in foreign {
                                 let due = self

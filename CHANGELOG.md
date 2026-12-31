@@ -4,6 +4,17 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.3] - 2027-01-01
+
+### Fixed
+
+- Stale foreign-subnet ARP entries (e.g. an old 192.168.137.x
+  ICS lease) no longer show in the client table as nameless
+  MAC rows, and FORCERENEW stops being sent to them, once the
+  same MAC already holds an active lease on the hotspot subnet
+  with a readable DHCP hostname. Genuinely foreign clients
+  without such a lease still show and are still force-renewed.
+
 ## [0.7.2] - 2026-12-31
 
 ### Fixed
