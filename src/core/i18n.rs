@@ -52,6 +52,7 @@ pub struct Strings {
     pub bandwidth_per_client: &'static str,
     pub bandwidth_total: &'static str,
     pub auto_fair: &'static str,
+    pub ttl_normalize: &'static str,
     pub dns_label: &'static str,
     pub dns_mode_upstream: &'static str,
     pub dns_mode_adblock: &'static str,
@@ -138,6 +139,7 @@ pub fn strings(lang: Language) -> Strings {
             bandwidth_per_client: "kbps/klien",
             bandwidth_total: "kbps total",
             auto_fair: "Auto-Fair: bagi bandwidth total rata ke klien aktif (0 = mati, limit per arah, Mode Router)",
+            ttl_normalize: "Normalisasi TTL paket keluar ke 128 (Mode Router)",
             dns_label: "DNS:",
             dns_mode_upstream: "Upstream voucher (default)",
             dns_mode_adblock: "Adblock \u{2014} AdGuard (94.140.14.14 / 94.140.15.15)",
@@ -221,6 +223,7 @@ pub fn strings(lang: Language) -> Strings {
             bandwidth_per_client: "kbps/client",
             bandwidth_total: "kbps total",
             auto_fair: "Auto-Fair: split total bandwidth equally among active clients (0 = off, limit per direction, Router mode)",
+            ttl_normalize: "Normalize outbound packet TTL to 128 (Router mode)",
             dns_label: "DNS:",
             dns_mode_upstream: "Voucher upstream (default)",
             dns_mode_adblock: "Adblock \u{2014} AdGuard (94.140.14.14 / 94.140.15.15)",
@@ -287,6 +290,9 @@ mod tests {
         assert_ne!(id.bandwidth_per_client, en.bandwidth_per_client);
         assert!(id.auto_fair.contains("Auto-Fair"));
         assert!(en.auto_fair.contains("Auto-Fair"));
+        assert!(id.ttl_normalize.contains("128"));
+        assert!(en.ttl_normalize.contains("128"));
+        assert_ne!(id.ttl_normalize, en.ttl_normalize);
         assert_ne!(id.dns_mode_upstream, en.dns_mode_upstream);
         assert_ne!(id.dns_mode_custom, en.dns_mode_custom);
         assert!(id.dns_mode_adblock.contains("94.140.14.14"));

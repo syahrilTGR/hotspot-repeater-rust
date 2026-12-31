@@ -4,6 +4,14 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [Unreleased]
+
+### Ditambahkan
+
+- Normalisasi TTL paket NAT keluar ke 128 (nilai bawaan host
+  Windows), opsi Pengaturan bawaan nyala, Mode Router, berlaku
+  live tanpa restart.
+
 ## [0.2.0] - 2026-12-31
 
 ### Ditambahkan

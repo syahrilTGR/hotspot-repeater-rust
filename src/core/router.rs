@@ -406,8 +406,24 @@ pub enum NatOutcome { Translated, NoMap, Drop, RateLimited }
 #[derive(Clone,Copy)]
 struct TokenBucket { tokens: f64, last: Instant }
 
-#[derive(Default)]
-pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant> }
+pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant>, ttl_normalize: bool }
+impl Default for Nat {
+    fn default() -> Self {
+        Self {
+            out: HashMap::new(), back: HashMap::new(), next: 0,
+            traffic: HashMap::new(), blocked_ips: HashSet::new(),
+            paused_ips: HashSet::new(), bandwidth: BandwidthLimit::default(),
+            bandwidth_up: HashMap::new(), bandwidth_down: HashMap::new(),
+            bandwidth_seen: HashMap::new(),
+            // Default nyala, selaras Config::default; service
+            // menimpanya dari config saat Start/apply live.
+            ttl_normalize: true,
+        }
+    }
+}
+/// TTL paket NAT keluar sesudah normalisasi: nilai bawaan
+/// Windows host sendiri.
+pub const TTL_NORMALIZED: u8 = 128;
 fn csum(data:&[u8])->u16{let mut s=0u32;let mut i=0;while i+1<data.len(){s+=u16::from_be_bytes([data[i],data[i+1]]) as u32;i+=2;}if i<data.len(){s+=(data[i] as u32)<<8;}while s>>16!=0{s=(s&0xffff)+(s>>16);}!(s as u16)}
 fn fix_checksums(p:&mut [u8]){let ihl=(p[0]&15) as usize*4;p[10]=0;p[11]=0;let c=csum(&p[..ihl]);p[10..12].copy_from_slice(&c.to_be_bytes());
  let proto=p[9]; if proto==6||proto==17 {let off=ihl;let coff=if proto==6{16}else{6};if p.len()>=off+coff+2{p[off+coff]=0;p[off+coff+1]=0;
@@ -448,6 +464,15 @@ impl Nat {
     }
     #[cfg(test)]
     pub fn bandwidth_limit(&self) -> BandwidthLimit { self.bandwidth }
+    /// Normalisasi TTL SNAT hidup (tanpa restart): paket
+    /// klien berikutnya keluar dengan TTL 128, atau TTL asli
+    /// klien bila dimatikan. DNAT tidak disentuh: TTL balasan
+    /// adalah urusan server/hop di perjalanan pulang.
+    pub fn set_ttl_normalize(&mut self, enabled: bool) {
+        self.ttl_normalize = enabled;
+    }
+    #[cfg(test)]
+    pub fn ttl_normalize(&self) -> bool { self.ttl_normalize }
 
     /// Token bucket satu paket. Burst = 250 ms rate efektif,
     /// dijepit 4 KiB..256 KiB: cukup untuk beberapa paket MTU
@@ -507,6 +532,7 @@ impl Nat {
         let mapped=*self.out.entry(key).or_insert_with(||{self.next=self.next.wrapping_add(1);NAT_PORT_START+(self.next%span)});
         self.back.insert((proto,mapped),key);
         self.traffic.entry(src).or_default().0 += p.len() as u64;
+        if self.ttl_normalize { p[8] = TTL_NORMALIZED; }
         p[12..16].copy_from_slice(&public.octets());
         if proto==1{p[ihl+4..ihl+6].copy_from_slice(&mapped.to_be_bytes());}else{p[ihl..ihl+2].copy_from_slice(&mapped.to_be_bytes());}
         fix_checksums(p); NatOutcome::Translated
@@ -555,6 +581,30 @@ impl Nat {
   // REQUEST tanpa hostname tidak menghapus nama.
   assert!(s.handle(&dhcp(3)).is_some());
   assert_eq!(s.leases_snapshot()[0].2.as_deref(),Some("HP-Ani"));
+ }
+ #[test]fn nat_ttl_normalize_default_on_checksum_sah(){
+  // Default nyala: TTL Android 64 keluar jadi 128 (Windows),
+  // checksum IP + UDP dihitung ulang dan sah (jumlah
+  // komplemen satu header/pseudo-header = 0).
+  let mut n=Nat::default(); assert!(n.ttl_normalize());
+  let mut p=vec![0u8;28];p[0]=0x45;p[2..4].copy_from_slice(&28u16.to_be_bytes());p[8]=64;p[9]=17;p[12..16].copy_from_slice(&[192,168,50,100]);p[16..20].copy_from_slice(&[8,8,8,8]);p[20..22].copy_from_slice(&1234u16.to_be_bytes());p[22..24].copy_from_slice(&53u16.to_be_bytes());p[24..26].copy_from_slice(&8u16.to_be_bytes());
+  assert!(n.outbound(&mut p,Ipv4Addr::new(10,0,0,5)));
+  assert_eq!(p[8],128);
+  assert_eq!(csum(&p[..20]),0);
+  let mut pseudo=Vec::new();pseudo.extend_from_slice(&p[12..20]);pseudo.push(0);pseudo.push(17);pseudo.extend_from_slice(&8u16.to_be_bytes());pseudo.extend_from_slice(&p[20..]);
+  assert_eq!(csum(&pseudo),0);
+  // Dimatikan live: TTL asli klien dipertahankan.
+  n.set_ttl_normalize(false); assert!(!n.ttl_normalize());
+  let mut q=vec![0u8;28];q[0]=0x45;q[8]=63;q[9]=17;q[12..16].copy_from_slice(&[192,168,50,100]);q[16..20].copy_from_slice(&[8,8,8,8]);q[20..22].copy_from_slice(&1235u16.to_be_bytes());q[22..24].copy_from_slice(&53u16.to_be_bytes());
+  assert!(n.outbound(&mut q,Ipv4Addr::new(10,0,0,5)));
+  assert_eq!(q[8],63);
+  assert_eq!(csum(&q[..20]),0);
+  // Dinyalakan lagi: paket berikutnya ternormalisasi lagi,
+  // TTL Windows yang sudah 128 tetap 128.
+  n.set_ttl_normalize(true);
+  let mut r=q.clone();r[8]=127;r[20..22].copy_from_slice(&1236u16.to_be_bytes());
+  assert!(n.outbound(&mut r,Ipv4Addr::new(10,0,0,5)));
+  assert_eq!(r[8],128);
  }
  #[test]fn nat_traffic_counts(){
   let mut n=Nat::default(); let mut p=vec![0u8;100];

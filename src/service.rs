@@ -127,6 +127,9 @@ pub struct Service {
     /// terakhir); pembeda transisi untuk log + tanda GUI.
     schedule_active_macs: std::collections::HashSet<[u8; 6]>,
     bandwidth: BandwidthLimit,
+    /// Normalisasi TTL SNAT ke 128 (default nyala, config
+    /// `ttl_normalize`); diterapkan Start + apply live.
+    ttl_normalize: bool,
     /// Mode DNS forwarder + DNS yang dibagikan ke klien
     /// (gateway kecuali Custom) dari Start/GUI terakhir;
     /// watchdog memakai ini, bukan membaca ulang config file
@@ -282,6 +285,7 @@ impl Service {
             night_schedules: Vec::new(),
             schedule_active_macs: std::collections::HashSet::new(),
             bandwidth: BandwidthLimit::default(),
+            ttl_normalize: true,
             dns_mode: DnsMode::Upstream,
             dns_shared: crate::core::router::GATEWAY,
             anti_sleep: None,
@@ -408,6 +412,7 @@ impl Service {
         self.set_paused(cfg.paused.clone());
         self.set_night_schedules(cfg.night_schedules.clone());
         self.set_bandwidth_limit(cfg.bandwidth_limit());
+        self.set_ttl_normalize(cfg.ttl_normalize);
         let runtime_net = cfg.router_net_for_runtime();
         let shared_dns = runtime_net
             .dns
@@ -1038,6 +1043,12 @@ impl Service {
                         ));
                     }
                     r.set_bandwidth_limit(self.bandwidth);
+                    self.ttl_normalize = cfg.ttl_normalize;
+                    r.set_ttl_normalize(self.ttl_normalize);
+                    self.log(&format!(
+                        "normalisasi TTL paket keluar: {}",
+                        if self.ttl_normalize { "aktif (TTL 128)" } else { "mati" }
+                    ));
                     // Counter NAT runtime baru mulai dari 0:
                     // baseline sesi lama dilupakan supaya delta
                     // riwayat sesi ini dihitung dari nol.
@@ -2127,6 +2138,20 @@ impl Service {
         self.log(&format!(
             "limit bandwidth diterapkan: per klien {} kbps, total {} kbps, auto-fair {}",
             limit.per_client_kbps, limit.total_kbps, limit.auto_fair
+        ));
+    }
+
+    /// Terapkan normalisasi TTL baru ke NAT hidup (tanpa
+    /// restart). Mode ICS tidak punya NAT kita, hanya
+    /// berlaku Mode Router.
+    pub fn set_ttl_normalize(&mut self, enabled: bool) {
+        self.ttl_normalize = enabled;
+        if let Some(r) = &self.router {
+            r.set_ttl_normalize(enabled);
+        }
+        self.log(&format!(
+            "normalisasi TTL diterapkan: {}",
+            if enabled { "aktif (TTL 128)" } else { "mati" }
         ));
     }
 

@@ -159,6 +159,7 @@ const IDC_DNS_MODE: i32 = 1049;
 const IDC_DNS_NOTE: i32 = 1050;
 const IDC_HISTORY: i32 = 1051;
 const IDC_NOTIFY_UPSTREAM: i32 = 1052;
+const IDC_TTL_NORMALIZE: i32 = 1053;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -726,6 +727,7 @@ struct Controls {
     bandwidth_total: HWND,
     bandwidth_total_unit: HWND,
     auto_fair: HWND,
+    ttl_normalize: HWND,
     schedule_label: HWND,
     schedule_enabled: HWND,
     schedule_start: HWND,
@@ -798,6 +800,7 @@ impl Controls {
             bandwidth_total: n,
             bandwidth_total_unit: n,
             auto_fair: n,
+            ttl_normalize: n,
             schedule_label: n,
             schedule_enabled: n,
             schedule_start: n,
@@ -811,7 +814,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 66] {
+    fn all(&self) -> [HWND; 67] {
         [
             self.heading,
             self.subtitle,
@@ -869,6 +872,7 @@ impl Controls {
             self.bandwidth_total,
             self.bandwidth_total_unit,
             self.auto_fair,
+            self.ttl_normalize,
             self.schedule_label,
             self.schedule_enabled,
             self.schedule_start,
@@ -905,6 +909,7 @@ struct App {
     bandwidth_per_client_kbps: u32,
     bandwidth_total_kbps: u32,
     bandwidth_auto_fair: bool,
+    ttl_normalize: bool,
     night_schedules: Vec<NightSchedule>,
     /// Mode DNS efektif yang ditampilkan combobox (config lama
     /// DNS eksplisit tampil Custom) + IP kustom yang
@@ -1055,6 +1060,7 @@ impl App {
             bandwidth_per_client_kbps: cfg.bandwidth_per_client_kbps,
             bandwidth_total_kbps: cfg.bandwidth_total_kbps,
             bandwidth_auto_fair: cfg.bandwidth_auto_fair,
+            ttl_normalize: cfg.ttl_normalize,
             night_schedules: cfg.night_schedules,
             dns_mode,
             custom_dns,
@@ -1138,6 +1144,7 @@ impl App {
             bandwidth_per_client_kbps: self.bandwidth_per_client_kbps,
             bandwidth_total_kbps: self.bandwidth_total_kbps,
             bandwidth_auto_fair: self.bandwidth_auto_fair,
+            ttl_normalize: self.ttl_normalize,
             night_schedules: self.night_schedules.clone(),
             dns_mode: self.dns_mode,
             net: self.net.clone(),
@@ -1490,6 +1497,7 @@ impl App {
             self.bandwidth_total_kbps = v;
         }
         self.bandwidth_auto_fair = is_checked(self.controls.auto_fair);
+        self.ttl_normalize = is_checked(self.controls.ttl_normalize);
         let sel = unsafe {
             SendMessageW(self.controls.upstream, CB_GETCURSEL, None, None).0
         };
@@ -2589,6 +2597,10 @@ impl App {
             "BUTTON", t.auto_fair,
             child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
             IDC_AUTO_FAIR, f)?;
+        c.ttl_normalize = self.create_setting(
+            "BUTTON", t.ttl_normalize,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_TTL_NORMALIZE, f)?;
         c.separator_clients = self.create_control(
             "STATIC",
             "",
@@ -2705,6 +2717,7 @@ impl App {
             set_text(self.controls.bandwidth_total,
                 &self.bandwidth_total_kbps.to_string());
             set_checked(self.controls.auto_fair, self.bandwidth_auto_fair);
+            set_checked(self.controls.ttl_normalize, self.ttl_normalize);
             set_checked(self.controls.show_password, self.show_password);
             for label in ["Bahasa Indonesia", "English"] {
                 let label_w = wide(label);
@@ -2969,14 +2982,33 @@ impl App {
             true,
         );
         y += notify_h;
-        for (hwnd, text) in [
-            (c.auto_reboot, t.auto_reboot),
-            (c.auto_fair, t.auto_fair),
-        ] {
-            let h = self.measure_text_h(text, self.font, w - s(22)).max(s(24));
-            move_window(hwnd, x, y, w, h, true);
-            y += h;
-        }
+        // Auto-reboot + normalisasi TTL berdampingan separuh
+        // lebar (pola dua notifikasi di atas): dialog tidak
+        // bertambah tinggi di layar 1280x800 scaling 125%.
+        let pair_w = (w - s(8)) / 2;
+        let pair_h = self
+            .measure_text_h(t.auto_reboot, self.font, pair_w - s(22))
+            .max(self.measure_text_h(
+                t.ttl_normalize,
+                self.font,
+                w - pair_w - s(8) - s(22),
+            ))
+            .max(s(24));
+        move_window(c.auto_reboot, x, y, pair_w, pair_h, true);
+        move_window(
+            c.ttl_normalize,
+            x + pair_w + s(8),
+            y,
+            w - pair_w - s(8),
+            pair_h,
+            true,
+        );
+        y += pair_h;
+        let auto_fair_h = self
+            .measure_text_h(t.auto_fair, self.font, w - s(22))
+            .max(s(24));
+        move_window(c.auto_fair, x, y, w, auto_fair_h, true);
+        y += auto_fair_h;
         move_window(c.separator_autostart, x, y + s(4), w, s(2), true);
         y += s(12);
         move_window(c.save, x, y, s(110), s(30), true);
@@ -3537,12 +3569,14 @@ impl App {
         set_checked(c.notify_upstream, self.notify_upstream);
         set_checked(c.auto_reboot, self.auto_reboot);
         set_checked(c.auto_fair, self.bandwidth_auto_fair);
+        set_checked(c.ttl_normalize, self.ttl_normalize);
         // Limit hanya ditegakkan NAT Mode Router; di Mode ICS
         // kontrolnya mati supaya tidak menjanjikan limit palsu.
         let bandwidth_enabled = self.mode == Mode::Router;
         set_enabled(c.bandwidth_per_client, bandwidth_enabled);
         set_enabled(c.bandwidth_total, bandwidth_enabled);
         set_enabled(c.auto_fair, bandwidth_enabled);
+        set_enabled(c.ttl_normalize, bandwidth_enabled);
         // DNS forwarder hanya Mode Router; IP kustom hanya
         // mode Custom. Pilihan combobox mengikuti dns_mode
         // (selchange menyinkronkannya lebih dulu).
@@ -3607,6 +3641,7 @@ impl App {
         set_text(c.bandwidth_per_client_unit, t.bandwidth_per_client);
         set_text(c.bandwidth_total_unit, t.bandwidth_total);
         set_text(c.auto_fair, t.auto_fair);
+        set_text(c.ttl_normalize, t.ttl_normalize);
         set_text(c.dns_label, t.dns_label);
         set_text(c.dns_note, t.dns_note);
         set_text(c.schedule_enabled, t.schedule_enabled);
@@ -3881,6 +3916,15 @@ impl App {
                 if self.local_error.is_none() {
                     self.apply_bandwidth_runtime();
                 }
+                self.refresh_ui();
+            }
+            (IDC_TTL_NORMALIZE, BN_CLICKED) => {
+                self.ttl_normalize = is_checked(self.controls.ttl_normalize);
+                self.sync_form_from_controls();
+                self.local_error = None;
+                // save_config mengirim ApplyConfig: service/
+                // legacy menerapkan TTL ke NAT hidup seketika.
+                self.save_config();
                 self.refresh_ui();
             }
             (IDC_SAVE, BN_CLICKED) => {

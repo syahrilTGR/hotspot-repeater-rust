@@ -231,6 +231,13 @@ pub struct Config {
     /// Mode DNS forwarder; config lama tanpa field ini =
     /// Upstream (race DNS voucher + publik, perilaku lama).
     pub dns_mode: DnsMode,
+    /// Normalisasi TTL paket NAT keluar (SNAT) ke 128, nilai
+    /// bawaan Windows host sendiri, supaya trafik klien
+    /// (Android/Linux TTL 64, Windows 128) tidak terlihat
+    /// sebagai dua keluarga TTL dari satu sesi upstream.
+    /// Config lama tanpa field ini = true (default nyala).
+    /// Hanya Mode Router; ICS tidak melewati NAT kita.
+    pub ttl_normalize: bool,
     pub net: RouterNet,
 }
 
@@ -256,6 +263,7 @@ impl Default for Config {
             bandwidth_total_kbps: 0,
             bandwidth_auto_fair: false,
             dns_mode: DnsMode::Upstream,
+            ttl_normalize: true,
             net: RouterNet::default(),
         }
     }
@@ -477,6 +485,7 @@ mod tests {
             bandwidth_total_kbps: 10000,
             bandwidth_auto_fair: true,
             dns_mode: DnsMode::Family,
+            ttl_normalize: false,
             net: RouterNet::default(),
         };
         cfg.save(&path).unwrap();
@@ -549,6 +558,16 @@ mod tests {
         assert!(!cfg.notify_upstream);
         // Terpisah dari notifikasi klien baru.
         assert!(cfg.notify_new_client);
+    }
+
+    #[test]
+    fn ttl_normalize_default_on_old_config() {
+        assert!(Config::default().ttl_normalize);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.ttl_normalize);
+        let cfg: Config =
+            serde_json::from_str(r#"{"ttl_normalize":false}"#).unwrap();
+        assert!(!cfg.ttl_normalize);
     }
 
     #[test]

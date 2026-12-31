@@ -55,6 +55,10 @@ old hardware with old GPU drivers.
 - **Bandwidth limit + Auto-Fair** — per-client token bucket (kbps per
   direction, off by default), or Auto-Fair sharing a total budget
   evenly across clients active in the last 10 seconds. Applies live.
+- **TTL normalization** — outbound NAT packets leave with TTL 128,
+  the Windows host's own default, instead of each client's original
+  TTL (Android/Linux 64, Windows 128). Option in Settings, on by
+  default, Router mode, applies live.
 - **Night schedule per device** — pause a MAC's internet on a daily
   window (default 22:00–06:00, wraps midnight) while its WiFi
   connection and DHCP lease stay intact.

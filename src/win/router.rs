@@ -576,6 +576,11 @@ impl RouterRuntime {
         self.nat.lock().unwrap_or_else(|e| e.into_inner())
             .set_bandwidth_limit(limit);
     }
+    /// Normalisasi TTL SNAT ke 128 hidup (tanpa restart).
+    pub fn set_ttl_normalize(&self, enabled: bool) {
+        self.nat.lock().unwrap_or_else(|e| e.into_inner())
+            .set_ttl_normalize(enabled);
+    }
     fn refresh_paused_ips(&self) {
         let macs = self.paused_macs.lock()
             .unwrap_or_else(|e| e.into_inner()).clone();

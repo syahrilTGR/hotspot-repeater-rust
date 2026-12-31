@@ -58,6 +58,10 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
 - **Limit bandwidth + Auto-Fair** — token bucket per klien (kbps per
   arah, bawaan mati), atau Auto-Fair membagi anggaran total rata ke
   klien aktif 10 detik terakhir. Berlaku live.
+- **Normalisasi TTL** — paket NAT keluar ber-TTL 128, nilai bawaan
+  host Windows sendiri, bukan TTL asli tiap klien (Android/Linux 64,
+  Windows 128). Opsi di Pengaturan, bawaan nyala, Mode Router,
+  berlaku live.
 - **Jadwal jam malam per perangkat** — pause internet MAC pada jendela
   harian (default 22:00–06:00, melewati tengah malam) selagi koneksi
   WiFi dan lease DHCP-nya tetap utuh.
