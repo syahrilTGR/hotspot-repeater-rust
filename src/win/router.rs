@@ -2,6 +2,7 @@
 //! Semua bind/open dilakukan synchronous di start(): kegagalan
 //! runtime adalah kegagalan Start, bukan thread mati diam-diam.
 use crate::core::config::{BandwidthLimit, DnsMode, RouterNet};
+use crate::core::queuetree::{classify_domain, QueueTree};
 use crate::core::hotspot::WinError;
 use crate::core::router::{
     addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_forcerenew, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, NatOutcome, GATEWAY,
@@ -742,6 +743,11 @@ impl RouterRuntime {
         self.nat.lock().unwrap_or_else(|e| e.into_inner())
             .set_bandwidth_limit(limit);
     }
+    /// Terapkan queue tree HTB kelas trafik ke NAT hidup.
+    pub fn set_queue_tree(&self, queue: QueueTree) {
+        self.nat.lock().unwrap_or_else(|e| e.into_inner())
+            .set_queue_tree(queue);
+    }
     /// Normalisasi TTL SNAT ke 128 hidup (tanpa restart).
     pub fn set_ttl_normalize(&self, enabled: bool) {
         self.nat.lock().unwrap_or_else(|e| e.into_inner())
@@ -931,6 +937,7 @@ fn nat_loop(
                     log(format!("NAT sampel {:?}: inbound={} ifIdx={} len={}", class, inbound, ifidx, p.len()));
                 }
             }
+            let mut class_hint = None;
             // Deteksi YouTube: SNI TLS keluar (sebelum SNAT,
             // src masih IP klien) + byte googlevideo masuk
             // (sesudah DNAT di cabang bawah).
@@ -943,6 +950,7 @@ fn nat_loop(
                         && p.len() > ihl + tcp_hl
                         && p[ihl + tcp_hl] == 0x16 {
                         if let Some(sni) = parse_tls_sni(&p[ihl + tcp_hl..]) {
+                            class_hint = classify_domain(&sni);
                             let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
                             yt_signals.lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -953,8 +961,14 @@ fn nat_loop(
             }
             match class {
                 NatClass::Snat => {
+                    if class_hint.is_none() && p.len() >= 20 {
+                        let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
+                        class_hint = yt_signals.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .class_for_ip(dst);
+                    }
                     match nat.lock().unwrap_or_else(|e| e.into_inner())
-                        .outbound_at(p, public, std::time::Instant::now()) {
+                        .outbound_classified(p, public, std::time::Instant::now(), class_hint) {
                         NatOutcome::Translated => {
                             counters.lock().unwrap_or_else(|e| e.into_inner()).snat += 1;
                             // SNAT via handle NETWORK outbound upstream.
@@ -969,8 +983,14 @@ fn nat_loop(
                     }
                 }
                 NatClass::DnatCandidate => {
+                    if p.len() >= 20 {
+                        let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+                        class_hint = yt_signals.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .class_for_ip(src);
+                    }
                     match nat.lock().unwrap_or_else(|e| e.into_inner())
-                        .inbound_at(p, std::time::Instant::now()) {
+                        .inbound_classified(p, std::time::Instant::now(), class_hint) {
                         NatOutcome::Translated => {
                             counters.lock().unwrap_or_else(|e| e.into_inner()).dnat += 1;
                             // Pola trafik googlevideo: byte masuk

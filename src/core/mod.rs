@@ -15,6 +15,7 @@ pub mod hotspot;
 pub mod state;
 pub mod portal;
 pub mod qr;
+pub mod queuetree;
 pub mod router;
 pub mod schedule;
 pub mod service_mode;

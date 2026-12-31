@@ -302,6 +302,9 @@ pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
 pub struct YtSignals {
     last_domain_signal: HashMap<Ipv4Addr, Instant>,
     googlevideo_ips: HashMap<Ipv4Addr, Instant>,
+    /// IP remote -> kelas queue tree dari jawaban DNS
+    /// (domain call/YouTube/unduhan yang dikenal).
+    class_ips: HashMap<Ipv4Addr, (super::queuetree::TrafficClass, Instant)>,
     googlevideo_bytes: HashMap<Ipv4Addr, u64>,
     pub captive: HashMap<Ipv4Addr, u64>,
 }
@@ -313,6 +316,14 @@ impl YtSignals {
         }
     }
     pub fn note_dns_response(&mut self, qname: &str, response: &[u8]) {
+        if let Some(class) = super::queuetree::classify_domain(qname) {
+            let now = Instant::now();
+            for ip in parse_dns_a_records(response) {
+                self.class_ips.insert(ip, (class, now));
+            }
+            self.class_ips
+                .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
+        }
         if is_googlevideo_domain(qname) {
             let now = Instant::now();
             for ip in parse_dns_a_records(response) {
@@ -322,6 +333,9 @@ impl YtSignals {
             self.googlevideo_ips
                 .retain(|_, at| at.elapsed() < Duration::from_secs(3600));
         }
+    }
+    pub fn class_for_ip(&self, ip: Ipv4Addr) -> Option<super::queuetree::TrafficClass> {
+        self.class_ips.get(&ip).map(|(class, _)| *class)
     }
     pub fn is_googlevideo_ip(&self, ip: Ipv4Addr) -> bool {
         self.googlevideo_ips.contains_key(&ip)

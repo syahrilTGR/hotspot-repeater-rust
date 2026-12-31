@@ -4,6 +4,23 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-31
+
+### Added
+
+- Queue tree (HTB) traffic classes, MikroTik-style: video call >
+  browsing > YouTube > downloads share a configurable total bandwidth
+  per direction (off by default, so existing behavior is unchanged).
+  Each class has a guaranteed share (30/30/25/15% by default) and may
+  borrow idle surplus, but lower classes cannot borrow the reserve
+  kept for higher ones. Classification uses DNS answers, TLS SNI,
+  ports (STUN/TURN/RTP for calls, torrent for downloads), and flow
+  size (browsing flows past 4 MiB are demoted to downloads).
+  Configurable in Settings (checkbox + total kbps) and via
+  `POST /api/v1/limits/queue-tree`; applies live.
+- Settings dialog is taller so the queue-tree row does not push
+  Save/Close off the dialog.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added

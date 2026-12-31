@@ -4,7 +4,7 @@
 //! listbox) yang dirender GDI: tidak butuh OpenGL sama sekali.
 //! Ini pengganti GUI berbasis OpenGL sebelumnya, yang atlas
 //! font-nya tampil sebagai kotak-kotak di Intel HD Graphics
-//! generasi pertama (OpenGL 2.1 driver tua). Perilaku
+//! generasi pertama laptop uji (OpenGL 2.1 driver tua). Perilaku
 //! dipertahankan persis dari versi sebelumnya.
 //!
 //! UI tidak pernah memanggil API hotspot langsung: semua operasi
@@ -22,6 +22,7 @@ use crate::core::schedule::{
     DEFAULT_NIGHT_START,
 };
 use crate::core::i18n::{strings, Strings};
+use crate::core::queuetree::QueueTree;
 use crate::core::ytlimit::YoutubeLimit;
 use crate::core::state::{
     start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS,
@@ -188,6 +189,9 @@ const IDC_HISTORY_RANGE_CUSTOM: i32 = 1065;
 const IDC_HISTORY_FROM: i32 = 1066;
 const IDC_HISTORY_TO: i32 = 1067;
 const IDC_HISTORY_APPLY: i32 = 1068;
+const IDC_QUEUE_TREE: i32 = 1077;
+const IDC_QUEUE_TOTAL: i32 = 1078;
+const IDC_QUEUE_TOTAL_UNIT: i32 = 1079;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -767,6 +771,9 @@ struct Controls {
     bandwidth_total: HWND,
     bandwidth_total_unit: HWND,
     auto_fair: HWND,
+    queue_tree: HWND,
+    queue_total: HWND,
+    queue_total_unit: HWND,
     ttl_normalize: HWND,
     portal_code_label: HWND,
     portal_code: HWND,
@@ -869,6 +876,9 @@ impl Controls {
             bandwidth_total: n,
             bandwidth_total_unit: n,
             auto_fair: n,
+            queue_tree: n,
+            queue_total: n,
+            queue_total_unit: n,
             ttl_normalize: n,
             portal_code_label: n,
             portal_code: n,
@@ -912,7 +922,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 96] {
+    fn all(&self) -> [HWND; 99] {
         [
             self.heading,
             self.subtitle,
@@ -970,6 +980,9 @@ impl Controls {
             self.bandwidth_total,
             self.bandwidth_total_unit,
             self.auto_fair,
+            self.queue_tree,
+            self.queue_total,
+            self.queue_total_unit,
             self.ttl_normalize,
             self.portal_code_label,
             self.portal_code,
@@ -1036,6 +1049,7 @@ struct App {
     bandwidth_per_client_kbps: u32,
     bandwidth_total_kbps: u32,
     bandwidth_auto_fair: bool,
+    queue_tree: QueueTree,
     ttl_normalize: bool,
     /// Pantau + login otomatis portal voucher MikroTik.
     portal_monitor_enabled: bool,
@@ -1209,6 +1223,7 @@ impl App {
             bandwidth_per_client_kbps: cfg.bandwidth_per_client_kbps,
             bandwidth_total_kbps: cfg.bandwidth_total_kbps,
             bandwidth_auto_fair: cfg.bandwidth_auto_fair,
+            queue_tree: cfg.queue_tree,
             ttl_normalize: cfg.ttl_normalize,
             portal_monitor_enabled: cfg.portal_monitor_enabled,
             portal_auto_login_enabled: cfg.portal_auto_login_enabled,
@@ -1304,6 +1319,7 @@ impl App {
             bandwidth_per_client_kbps: self.bandwidth_per_client_kbps,
             bandwidth_total_kbps: self.bandwidth_total_kbps,
             bandwidth_auto_fair: self.bandwidth_auto_fair,
+            queue_tree: self.queue_tree,
             ttl_normalize: self.ttl_normalize,
             portal_monitor_enabled: self.portal_monitor_enabled,
             portal_auto_login_enabled: self.portal_auto_login_enabled,
@@ -1691,6 +1707,10 @@ impl App {
                 return;
             }
         }
+        if let Err(e) = self.queue_tree.validate() {
+            self.local_error = Some(format!("Setting queue tree tidak valid: {e}"));
+            return;
+        }
         // Custom wajib IP eksplisit selain gateway: kosong/
         // gateway berarti tidak ada resolver kustom, dan
         // diam-diam jatuh ke upstream mengkhianati pilihan.
@@ -1797,6 +1817,10 @@ impl App {
             self.bandwidth_total_kbps = v;
         }
         self.bandwidth_auto_fair = is_checked(self.controls.auto_fair);
+        self.queue_tree.enabled = is_checked(self.controls.queue_tree);
+        if let Some(v) = parse_kbps(self.controls.queue_total) {
+            self.queue_tree.total_kbps = v;
+        }
         self.ttl_normalize = is_checked(self.controls.ttl_normalize);
         self.portal_monitor_enabled =
             is_checked(self.controls.portal_monitor);
@@ -1962,7 +1986,7 @@ impl App {
             self.request_stop();
         } else if self.snapshot.can_stop {
             // Radio/state masih ada tapi bukan Administrator:
-            // jangan keluar senyap meninggalkan SYH broadcast
+            // jangan keluar senyap meninggalkan hotspot broadcast
             // tanpa runtime. Tampilkan jendela + banner restart
             // as Administrator; Keluar sesudah itu mematikan
             // radio bersih dulu.
@@ -2800,7 +2824,7 @@ impl App {
             left: 0,
             top: 0,
             right: scale(560, self.dpi),
-            bottom: scale(620, self.dpi),
+            bottom: scale(656, self.dpi),
         };
         unsafe {
             let _ =
@@ -2815,7 +2839,7 @@ impl App {
                 PCWSTR(title.as_ptr()),
                 style,
                 140,
-                80,
+                40,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
                 Some(owner),
@@ -3061,6 +3085,16 @@ impl App {
         c.bandwidth_total_unit = self.create_setting(
             "STATIC", t.bandwidth_total, child | SS_NOPREFIX,
             IDC_BANDWIDTH_TOTAL_UNIT, f)?;
+        c.queue_tree = self.create_setting(
+            "BUTTON", t.queue_tree,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_QUEUE_TREE, f)?;
+        c.queue_total = self.create_setting(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+            IDC_QUEUE_TOTAL, f)?;
+        c.queue_total_unit = self.create_setting(
+            "STATIC", t.bandwidth_total, child | SS_NOPREFIX,
+            IDC_QUEUE_TOTAL_UNIT, f)?;
         // Portal voucher MikroTik: kode (password edit, DPAPI
         // saat Simpan) + checkbox pantau/login otomatis, lalu
         // URL cek status dan URL login yang bisa diubah.
@@ -3354,6 +3388,9 @@ impl App {
             set_text(self.controls.bandwidth_total,
                 &self.bandwidth_total_kbps.to_string());
             set_checked(self.controls.auto_fair, self.bandwidth_auto_fair);
+            set_checked(self.controls.queue_tree, self.queue_tree.enabled);
+            set_text(self.controls.queue_total,
+                &self.queue_tree.total_kbps.to_string());
             set_checked(self.controls.ttl_normalize, self.ttl_normalize);
             set_text(self.controls.portal_code, &self.voucher_code.clone());
             set_checked(
@@ -3605,6 +3642,10 @@ impl App {
         move_window(c.bandwidth_per_client_unit, field_x + s(100), y + s(5), s(104), s(18), true);
         move_window(c.bandwidth_total, field_x + s(208), y, s(96), s(26), true);
         move_window(c.bandwidth_total_unit, field_x + s(308), y + s(5), s(120), s(18), true);
+        y += s(26) + s(6);
+        move_window(c.queue_tree, x, y + s(3), label_w + s(196), s(24), true);
+        move_window(c.queue_total, field_x + s(208), y, s(96), s(26), true);
+        move_window(c.queue_total_unit, field_x + s(308), y + s(5), s(120), s(18), true);
         y += s(26) + s(6);
         move_window(c.portal_code_label, x, y + s(5), label_w, s(18), true);
         move_window(c.portal_code, field_x, y, s(170), s(26), true);
@@ -3863,7 +3904,7 @@ impl App {
         // diperbarui -> sel yang sama ditulis ulang tanpa henti
         // -> stack overflow c00000fd, app tertutup sendiri
         // beberapa detik sesudah klien terhubung + traffic
-        // berubah (WER 31 Des 06:24, ntdll). EN_CHANGE/
+        // berubah (WER laptop uji 31 Des 06:24, ntdll). EN_CHANGE/
         // CBN_SELCHANGE sudah dijaga is_updating; refresh
         // bersarang sekarang ditolak di pintu yang sama.
         if is_updating() {
@@ -4318,6 +4359,7 @@ impl App {
         set_checked(c.notify_upstream, self.notify_upstream);
         set_checked(c.auto_reboot, self.auto_reboot);
         set_checked(c.auto_fair, self.bandwidth_auto_fair);
+        set_checked(c.queue_tree, self.queue_tree.enabled);
         set_checked(c.ttl_normalize, self.ttl_normalize);
         set_checked(c.portal_monitor, self.portal_monitor_enabled);
         set_checked(c.portal_auto_login, self.portal_auto_login_enabled);
@@ -4329,6 +4371,8 @@ impl App {
         set_enabled(c.bandwidth_per_client, bandwidth_enabled);
         set_enabled(c.bandwidth_total, bandwidth_enabled);
         set_enabled(c.auto_fair, bandwidth_enabled);
+        set_enabled(c.queue_tree, bandwidth_enabled);
+        set_enabled(c.queue_total, bandwidth_enabled);
         set_enabled(c.ttl_normalize, bandwidth_enabled);
         // DNS forwarder hanya Mode Router; IP kustom hanya
         // mode Custom. Pilihan combobox mengikuti dns_mode
@@ -4455,6 +4499,8 @@ impl App {
         set_text(c.bandwidth_per_client_unit, t.bandwidth_per_client);
         set_text(c.bandwidth_total_unit, t.bandwidth_total);
         set_text(c.auto_fair, t.auto_fair);
+        set_text(c.queue_tree, t.queue_tree);
+        set_text(c.queue_total_unit, t.bandwidth_total);
         set_text(c.ttl_normalize, t.ttl_normalize);
         set_text(c.portal_code_label, t.portal_code);
         set_text(c.portal_monitor, t.portal_monitor);
@@ -4819,6 +4865,14 @@ impl App {
                 if self.local_error.is_none() {
                     self.apply_bandwidth_runtime();
                 }
+                self.refresh_ui();
+            }
+            (IDC_QUEUE_TREE, BN_CLICKED) => {
+                self.queue_tree.enabled = is_checked(self.controls.queue_tree);
+                self.sync_form_from_controls();
+                self.local_error = None;
+                // ApplyConfig menerapkan queue tree ke NAT hidup.
+                self.save_config();
                 self.refresh_ui();
             }
             (IDC_TTL_NORMALIZE, BN_CLICKED) => {
@@ -5451,7 +5505,7 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
 
 /// Daftarkan class + buat jendela utama. Ukuran awal client
 /// 520x640 logis, dijepit ke area kerja layar (1280x800 scaling
-/// 125%: tinggi client yang muat lebih kecil, daftar
+/// 125% di laptop uji: tinggi client yang muat lebih kecil, daftar
 /// klien menyusut lewat layout).
 fn create_main_window(app: &mut App) -> Result<HWND, String> {
     let hmodule = unsafe { GetModuleHandleW(None) }

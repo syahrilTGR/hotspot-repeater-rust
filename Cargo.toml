@@ -1,6 +1,6 @@
 [package]
 name = "hotspot-repeater"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Hotspot Repeater Rust: Windows hosted-network hotspot with Router NAT (DHCP, DNS forwarder, WinDivert NAT), Windows service runtime, tray GUI, and autostart"
 license = "MIT"

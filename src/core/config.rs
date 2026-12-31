@@ -2,6 +2,7 @@
 
 use crate::core::portal::parse_portal_url;
 use crate::core::schedule::NightSchedule;
+use crate::core::queuetree::QueueTree;
 use crate::core::ytlimit::YoutubeLimit;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -236,6 +237,11 @@ pub struct Config {
     pub bandwidth_total_kbps: u32,
     /// Bagi bandwidth total rata ke klien aktif secara dinamis.
     pub bandwidth_auto_fair: bool,
+    /// Queue tree HTB kelas trafik (call/browsing/YouTube/
+    /// unduhan) berbagi total per arah. Config lama tanpa
+    /// field ini = mati, perilaku lama tidak berubah.
+    #[serde(default)]
+    pub queue_tree: QueueTree,
     /// Mode DNS forwarder; config lama tanpa field ini =
     /// Upstream (race DNS voucher + publik, perilaku lama).
     pub dns_mode: DnsMode,
@@ -290,6 +296,7 @@ impl Default for Config {
             bandwidth_per_client_kbps: 0,
             bandwidth_total_kbps: 0,
             bandwidth_auto_fair: false,
+            queue_tree: QueueTree::default(),
             dns_mode: DnsMode::Upstream,
             ttl_normalize: true,
             portal_monitor_enabled: false,
@@ -385,7 +392,8 @@ impl Config {
     }
 
     pub fn validate_bandwidth(&self) -> Result<(), String> {
-        self.bandwidth_limit().validate()
+        self.bandwidth_limit().validate()?;
+        self.queue_tree.validate()
     }
 
     /// Mode DNS efektif (lihat `DnsMode::effective`): DNS
@@ -561,6 +569,7 @@ mod tests {
             bandwidth_per_client_kbps: 2000,
             bandwidth_total_kbps: 10000,
             bandwidth_auto_fair: true,
+            queue_tree: QueueTree { enabled: true, total_kbps: 10000, ..QueueTree::default() },
             dns_mode: DnsMode::Family,
             ttl_normalize: false,
             portal_monitor_enabled: true,

@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.5.0-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.6.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -58,6 +58,15 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
 - **Limit bandwidth + Auto-Fair** — token bucket per klien (kbps per
   arah, bawaan mati), atau Auto-Fair membagi anggaran total rata ke
   klien aktif 10 detik terakhir. Berlaku live.
+- **Queue tree (HTB)** — kelas trafik ala MikroTik
+  (video call > browsing > YouTube > unduhan) berbagi total yang
+  dapat diatur per arah, bawaan mati. Tiap kelas punya jaminan share
+  (default 30/30/25/15%) dan boleh meminjam surplus yang menganggur;
+  kelas rendah tidak bisa meminjam cadangan kelas lebih tinggi, jadi
+  banjir unduhan tidak menghabiskan jatah call. Klasifikasi memakai
+  jawaban DNS, SNI TLS, port (STUN/TURN/RTP, torrent), dan ukuran
+  flow (flow browsing lewat 4 MiB menjadi unduhan). Checkbox
+  Pengaturan + total kbps, atau API lokal; berlaku live.
 - **Normalisasi TTL** — paket NAT keluar ber-TTL 128, nilai bawaan
   host Windows sendiri, bukan TTL asli tiap klien (Android/Linux 64,
   Windows 128). Opsi di Pengaturan, bawaan nyala, Mode Router,
@@ -232,7 +241,7 @@ Endpoint: `GET /status`, `/clients`, `/usage?days=7`,
 `/history?days=7` (atau `from`+`to`), `/config` (tanpa passphrase
 hotspot dan tanpa kode voucher), serta `POST /start`, `/stop`,
 `/restart`, `/clients/pause`, `/clients/resume`,
-`/clients/blacklist`, `/limits/bandwidth`, `/limits/night`, dan
+`/clients/blacklist`, `/limits/bandwidth`, `/limits/queue-tree`, `/limits/night`, dan
 `/limits/youtube` (body JSON berisi `mac` untuk kontrol per device;
 `"remove":true` menghapus limit). Mutasi tersimpan ke config service
 dan berlaku live, sama seperti Simpan di GUI. Dokumentasi tabel

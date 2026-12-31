@@ -2,6 +2,7 @@
 //! Socket/WinDivert di lapisan Windows; logika paket di sini teruji Linux.
 use std::collections::{HashMap, HashSet};
 use crate::core::config::{BandwidthLimit, DnsMode, RouterNet};
+use crate::core::queuetree::{classify_port, QueueTree, QueueTreeLimiter, TrafficClass};
 use std::time::{Duration, Instant};
 use std::net::Ipv4Addr;
 
@@ -435,7 +436,7 @@ pub enum NatOutcome { Translated, NoMap, Drop, RateLimited }
 #[derive(Clone,Copy)]
 struct TokenBucket { tokens: f64, last: Instant }
 
-pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant>, ttl_normalize: bool }
+pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant>, ttl_normalize: bool, queue_up: QueueTreeLimiter, queue_down: QueueTreeLimiter, flow_class: HashMap<Key,TrafficClass>, flow_down_bytes: HashMap<Key,u64> }
 impl Default for Nat {
     fn default() -> Self {
         Self {
@@ -447,6 +448,10 @@ impl Default for Nat {
             // Default nyala, selaras Config::default; service
             // menimpanya dari config saat Start/apply live.
             ttl_normalize: true,
+            queue_up: QueueTreeLimiter::default(),
+            queue_down: QueueTreeLimiter::default(),
+            flow_class: HashMap::new(),
+            flow_down_bytes: HashMap::new(),
         }
     }
 }
@@ -470,6 +475,8 @@ impl Nat {
     pub fn clear_mappings(&mut self) {
         self.out.clear();
         self.back.clear();
+        self.flow_class.clear();
+        self.flow_down_bytes.clear();
     }
     /// Pause per IP lease: SNAT+DNAT didrop, lease DHCP utuh.
     pub fn set_paused_ips(&mut self, ips: &[Ipv4Addr]) {
@@ -493,6 +500,14 @@ impl Nat {
     }
     #[cfg(test)]
     pub fn bandwidth_limit(&self) -> BandwidthLimit { self.bandwidth }
+    /// Terapkan queue tree baru ke runtime hidup (per arah
+    /// bucket terpisah). Tidak valid fail-open jadi mati.
+    pub fn set_queue_tree(&mut self, queue: QueueTree) {
+        self.queue_up.set_config(queue);
+        self.queue_down.set_config(queue);
+    }
+    #[cfg(test)]
+    pub fn queue_tree(&self) -> QueueTree { self.queue_up.config() }
     /// Normalisasi TTL SNAT hidup (tanpa restart): paket
     /// klien berikutnya keluar dengan TTL 128, atau TTL asli
     /// klien bila dimatikan. DNAT tidak disentuh: TTL balasan
@@ -548,7 +563,11 @@ impl Nat {
     pub fn outbound(&mut self,p:&mut [u8],public:Ipv4Addr)->bool{
         self.outbound_at(p,public,Instant::now())==NatOutcome::Translated
     }
+    #[cfg(test)]
     pub fn outbound_at(&mut self,p:&mut [u8],public:Ipv4Addr,now:Instant)->NatOutcome{
+        self.outbound_classified(p,public,now,None)
+    }
+    pub fn outbound_classified(&mut self,p:&mut [u8],public:Ipv4Addr,now:Instant,hint:Option<TrafficClass>)->NatOutcome{
         if p.len()<20||p[0]>>4!=4{return NatOutcome::Drop;} let ihl=(p[0]&15) as usize*4;
         if ihl<20||p.len()<ihl{return NatOutcome::Drop;}
         let proto=p[9];
@@ -556,6 +575,11 @@ impl Nat {
         if self.blocked_ips.contains(&src) || self.paused_ips.contains(&src) { return NatOutcome::Drop; }
         if !self.rate_allow(src,false,p.len(),now) { return NatOutcome::RateLimited; }
         let sport=if proto==1{u16::from_be_bytes([p[ihl+4],p[ihl+5]])}else{u16::from_be_bytes([p[ihl],p[ihl+1]])};
+        let dport=if proto==1{0}else{u16::from_be_bytes([p[ihl+2],p[ihl+3]])};
+        let flow=Key{proto,ip:src,port:sport};
+        let class=hint.or_else(||self.flow_class.get(&flow).copied()).unwrap_or_else(||classify_port(proto,dport));
+        self.flow_class.insert(flow,class);
+        if !self.queue_up.allow(class,p.len(),now) { return NatOutcome::RateLimited; }
         let key=Key{proto,ip:src,port:sport};
         let span=(NAT_PORT_END-NAT_PORT_START+1) as u16;
         let mapped=*self.out.entry(key).or_insert_with(||{self.next=self.next.wrapping_add(1);NAT_PORT_START+(self.next%span)});
@@ -570,7 +594,11 @@ impl Nat {
     pub fn inbound(&mut self,p:&mut [u8])->bool{
         self.inbound_at(p,Instant::now())==NatOutcome::Translated
     }
+    #[cfg(test)]
     pub fn inbound_at(&mut self,p:&mut [u8],now:Instant)->NatOutcome{
+        self.inbound_classified(p,now,None)
+    }
+    pub fn inbound_classified(&mut self,p:&mut [u8],now:Instant,hint:Option<TrafficClass>)->NatOutcome{
         if p.len()<20||p[0]>>4!=4{return NatOutcome::Drop;} let ihl=(p[0]&15) as usize*4;
         if ihl<20||p.len()<ihl{return NatOutcome::Drop;}
         let proto=p[9];
@@ -578,6 +606,18 @@ impl Nat {
         let Some(key)=self.back.get(&(proto,dport)).copied() else{return NatOutcome::NoMap};
         if self.blocked_ips.contains(&key.ip) || self.paused_ips.contains(&key.ip) { return NatOutcome::Drop; }
         if !self.rate_allow(key.ip,true,p.len(),now) { return NatOutcome::RateLimited; }
+        let sport=if proto==1{0}else{u16::from_be_bytes([p[ihl],p[ihl+1]])};
+        let mut class=hint.or_else(||self.flow_class.get(&key).copied()).unwrap_or_else(||classify_port(proto,sport));
+        // Flow browsing yang sudah mengunduh >4 MiB adalah
+        // unduhan besar: turunkan kelasnya supaya tidak
+        // menghabiskan jaminan browsing/call.
+        let down_total=self.flow_down_bytes.entry(key).or_default();
+        *down_total+=p.len() as u64;
+        if class==TrafficClass::Browsing && *down_total>4*1024*1024 {
+            class=TrafficClass::Download;
+        }
+        self.flow_class.insert(key,class);
+        if !self.queue_down.allow(class,p.len(),now) { return NatOutcome::RateLimited; }
         self.traffic.entry(key.ip).or_default().1 += p.len() as u64;
         p[16..20].copy_from_slice(&key.ip.octets());
         if proto==1{p[ihl+4..ihl+6].copy_from_slice(&key.port.to_be_bytes());}else{p[ihl+2..ihl+4].copy_from_slice(&key.port.to_be_bytes());}
@@ -915,6 +955,19 @@ impl Nat {
    assert_eq!(n.outbound_at(&mut udp_up(101,10000),Ipv4Addr::new(10,0,0,5),t0),
     NatOutcome::Translated);
   }
+ }
+ #[test]fn queue_tree_download_flood_call_tetap_lewat(){
+  let mut n=Nat::default();
+  assert!(!n.queue_tree().enabled);
+  n.set_queue_tree(QueueTree{enabled:true,total_kbps:800,..QueueTree::default()});
+  let t0=Instant::now(); let public=Ipv4Addr::new(10,0,0,5);
+  let mut limited=false;
+  for _ in 0..100 {
+   if n.outbound_classified(&mut udp_up(101,1500),public,t0,Some(TrafficClass::Download))==NatOutcome::RateLimited { limited=true; }
+  }
+  assert!(limited);
+  assert_eq!(n.outbound_classified(&mut udp_up(102,1500),public,t0,Some(TrafficClass::Call)),NatOutcome::Translated);
+  assert_eq!(n.outbound_classified(&mut udp_up(101,1500),public,t0,Some(TrafficClass::Download)),NatOutcome::RateLimited);
  }
  #[test]fn bandwidth_per_klien_burst_lalu_drop_lalu_refill(){
   // 800 kbps = 100_000 B/s, burst 250 ms = 25_000 byte.

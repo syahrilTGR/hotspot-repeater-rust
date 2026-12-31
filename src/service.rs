@@ -38,6 +38,7 @@ use crate::core::control::{classify_health, Health};
 use crate::core::ytlimit::{
     sanitized_youtube_limits, YoutubeLimit, YtEvent, YtTracker,
 };
+use crate::core::queuetree::QueueTree;
 use crate::core::service_mode::RuntimeOwner;
 use crate::core::state::{
     block_sync_action, corrupt_quarantine_path, decide_retry, hotspot_subnet, merge_old_ics,
@@ -159,6 +160,7 @@ pub struct Service {
     /// terakhir); pembeda transisi untuk log + tanda GUI.
     schedule_active_macs: std::collections::HashSet<[u8; 6]>,
     bandwidth: BandwidthLimit,
+    queue_tree: QueueTree,
     /// Normalisasi TTL SNAT ke 128 (default nyala, config
     /// `ttl_normalize`); diterapkan Start + apply live.
     ttl_normalize: bool,
@@ -384,6 +386,7 @@ impl Service {
             yt_prev_googlevideo: std::collections::HashMap::new(),
             schedule_active_macs: std::collections::HashSet::new(),
             bandwidth: BandwidthLimit::default(),
+            queue_tree: QueueTree::default(),
             ttl_normalize: true,
             dns_mode: DnsMode::Upstream,
             dns_shared: crate::core::router::GATEWAY,
@@ -534,6 +537,7 @@ impl Service {
         self.set_night_schedules(cfg.night_schedules.clone());
         self.set_youtube_limits(cfg.youtube_limits.clone());
         self.set_bandwidth_limit(cfg.bandwidth_limit());
+        self.set_queue_tree(cfg.queue_tree);
         self.set_ttl_normalize(cfg.ttl_normalize);
         let runtime_net = cfg.router_net_for_runtime();
         let shared_dns = runtime_net
@@ -1306,6 +1310,23 @@ impl Service {
                         ));
                     }
                     r.set_bandwidth_limit(self.bandwidth);
+                    self.queue_tree = cfg.queue_tree;
+                    if let Err(e) = self.queue_tree.validate() {
+                        self.log(&format!(
+                            "PERINGATAN queue tree config tidak valid ({e}); queue tree dimatikan"
+                        ));
+                        self.queue_tree = QueueTree::default();
+                    } else if self.queue_tree.enabled {
+                        self.log(&format!(
+                            "queue tree aktif: total {} kbps per arah, share call/browsing/youtube/download {}/{}/{}/{}%",
+                            self.queue_tree.total_kbps,
+                            self.queue_tree.call_share_pct,
+                            self.queue_tree.browsing_share_pct,
+                            self.queue_tree.youtube_share_pct,
+                            self.queue_tree.download_share_pct
+                        ));
+                    }
+                    r.set_queue_tree(self.queue_tree);
                     self.ttl_normalize = cfg.ttl_normalize;
                     r.set_ttl_normalize(self.ttl_normalize);
                     self.log(&format!(
@@ -1526,7 +1547,7 @@ impl Service {
             self.stop_without_known_installed(restore)
         };
         // Verifikasi radio benar-benar mati: Keluar/Stop tidak
-        // boleh mengaku bersih selagi SYH masih broadcast tanpa
+        // boleh mengaku bersih selagi hotspot masih broadcast tanpa
         // runtime. Masih Started -> force_stop sekali lagi,
         // tetap Started -> Stop gagal terlihat, app tidak keluar
         // senyap. Status tidak terbaca tidak menggagalkan Stop
@@ -3110,6 +3131,25 @@ impl Service {
         ));
     }
 
+    /// Terapkan queue tree baru ke runtime hidup (tanpa
+    /// restart). Mode ICS tidak punya NAT kita, hanya
+    /// berlaku Mode Router.
+    pub fn set_queue_tree(&mut self, queue: QueueTree) {
+        self.queue_tree = queue;
+        if let Some(r) = &self.router {
+            r.set_queue_tree(queue);
+        }
+        self.log(&format!(
+            "queue tree diterapkan: {} total {} kbps per arah, share {}/{}/{}/{}%",
+            if queue.enabled { "aktif" } else { "mati" },
+            queue.total_kbps,
+            queue.call_share_pct,
+            queue.browsing_share_pct,
+            queue.youtube_share_pct,
+            queue.download_share_pct
+        ));
+    }
+
     /// Terapkan normalisasi TTL baru ke NAT hidup (tanpa
     /// restart). Mode ICS tidak punya NAT kita, hanya
     /// berlaku Mode Router.
@@ -3571,7 +3611,7 @@ impl Service {
             running: self.running,
             // Radio Started selalu bisa (dan saat Keluar wajib)
             // dimatikan, walau state persisten sudah absen:
-            // keluar app tidak boleh meninggalkan SYH broadcast
+            // keluar app tidak boleh meninggalkan hotspot broadcast
             // tanpa runtime/internet.
             can_stop: self.running
                 || hotspot_state == Some(2)

@@ -267,6 +267,11 @@ pub fn run_api(
                 cfg.bandwidth_auto_fair = limit.auto_fair;
             }),
         ),
+        ApiAction::QueueTree(queue) => from_result(
+            service.api_update_config(|cfg| {
+                cfg.queue_tree = queue;
+            }),
+        ),
         ApiAction::Night { schedule, remove } => from_result(
             service.api_update_config(|cfg| {
                 cfg.night_schedules

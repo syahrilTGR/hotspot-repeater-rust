@@ -15,6 +15,7 @@
 
 use super::clients::{format_mac, Client};
 use super::config::{BandwidthLimit, Config};
+use super::queuetree::QueueTree;
 use super::schedule::NightSchedule;
 use super::usage::{DailyUsage, DeviceUsageTotal};
 use super::ytlimit::YoutubeLimit;
@@ -59,6 +60,7 @@ pub enum ApiAction {
     Resume { mac: String },
     Blacklist { mac: String, blacklisted: bool },
     Bandwidth(BandwidthLimit),
+    QueueTree(QueueTree),
     Night { schedule: NightSchedule, remove: bool },
     Youtube { limit: YoutubeLimit, remove: bool },
 }
@@ -265,6 +267,12 @@ pub fn route(req: &HttpRequest) -> Result<ApiAction, ApiError> {
                 .map_err(|e| ApiError::new(400, e))?;
             Ok(ApiAction::Bandwidth(limit))
         }
+        ("POST", "/api/v1/limits/queue-tree") => {
+            let queue: QueueTree = serde_json::from_value(body_json(req)?)
+                .map_err(|e| ApiError::new(400, format!("invalid queue tree: {e}")))?;
+            queue.validate().map_err(|e| ApiError::new(400, e))?;
+            Ok(ApiAction::QueueTree(queue))
+        }
         ("POST", "/api/v1/limits/night") => {
             let body = body_json(req)?;
             let remove = body.get("remove").and_then(Value::as_bool).unwrap_or(false);
@@ -301,6 +309,7 @@ pub fn route(req: &HttpRequest) -> Result<ApiAction, ApiError> {
         | (_, "/api/v1/clients/resume")
         | (_, "/api/v1/clients/blacklist")
         | (_, "/api/v1/limits/bandwidth")
+        | (_, "/api/v1/limits/queue-tree")
         | (_, "/api/v1/limits/night")
         | (_, "/api/v1/limits/youtube") => {
             Err(ApiError::new(405, "method not allowed for this endpoint"))
@@ -330,6 +339,7 @@ pub fn safe_config_json(cfg: &Config) -> Value {
         "notify_upstream": cfg.notify_upstream,
         "auto_reboot": cfg.auto_reboot,
         "bandwidth": cfg.bandwidth_limit(),
+        "queue_tree": cfg.queue_tree,
         "dns_mode": cfg.dns_mode,
         "ttl_normalize": cfg.ttl_normalize,
         "portal_monitor_enabled": cfg.portal_monitor_enabled,
@@ -439,6 +449,18 @@ mod tests {
             "POST",
             "/api/v1/limits/bandwidth",
             r#"{"per_client_kbps":10,"total_kbps":0,"auto_fair":false}"#
+        ))
+        .is_err());
+        assert!(route(&req(
+            "POST",
+            "/api/v1/limits/queue-tree",
+            r#"{"enabled":true,"total_kbps":10000}"#
+        ))
+        .is_ok());
+        assert!(route(&req(
+            "POST",
+            "/api/v1/limits/queue-tree",
+            r#"{"enabled":true,"total_kbps":10}"#
         ))
         .is_err());
         assert!(route(&req(
