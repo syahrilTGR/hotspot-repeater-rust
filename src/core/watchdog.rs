@@ -17,10 +17,11 @@ pub const FAIL_THRESHOLD: u32 = 3;
 pub const RECONNECT_EVERY_CHECKS: u32 = 2;
 /// Eskalasi terakhir (izin Syahril): reboot otomatis sesudah
 /// upstream dinyatakan putus selama sekian cek beruntun tanpa
-/// pulih. Ambang total ~3 menit putus: deklarasi ~90 detik
-/// (FAIL_THRESHOLD) + 3 cek x 30 detik di sini, lalu hitung
-/// mundur shutdown 30 detik. Reboot memulihkan driver Wi-Fi
-/// yang menggantung.
+/// pulih. Ambang total
+/// ~3 menit putus: deklarasi ~90 detik (FAIL_THRESHOLD)
+/// + 3 cek x 30 detik di sini, lalu hitung mundur shutdown
+/// 30 detik. Reboot memulihkan
+/// driver Wi-Fi yang menggantung.
 pub const REBOOT_AFTER_DOWN_CHECKS: u32 = 3;
 /// Cooldown anti-loop: minimal jarak antar reboot otomatis.
 /// Upstream yang memang mati (voucher habis) tidak boleh
@@ -42,7 +43,7 @@ pub const NOTIFY_FLAP_COOLDOWN_SECS: u64 = 5 * 60;
 /// Dibuat [`UpstreamNotifyTracker`] dari transisi watchdog;
 /// GUI hanya memilih teks i18n per varian. Serialize: notifikasi
 /// ikut snapshot pipe service -> GUI klien (fitur 6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UpstreamNotification {
     /// Baru dinyatakan putus. `reconnecting` = asosiasi Wi-Fi
     /// ikut putus dan profil tersimpan dicoba disambung ulang;
@@ -67,6 +68,12 @@ pub enum UpstreamNotification {
     /// Login otomatis portal gagal (kode ditolak / portal
     /// tidak menjawab); dicoba lagi dengan backoff.
     PortalLoginFailed,
+    /// Limit durasi YouTube satu perangkat tercapai: sesi
+    /// penuh masuk jeda, atau kuota harian habis. Seluruh
+    /// internet device di-pause + halaman istirahat.
+    YoutubeLimitReached { device: String, quota: bool },
+    /// Jeda/kuota limit YouTube selesai, akses pulih.
+    YoutubeLimitRecovered { device: String },
 }
 
 /// Penentu murni balloon tray upstream: sekali per transisi,
@@ -358,15 +365,15 @@ mod tests {
 
     #[test]
     fn parse_profile_from_netsh() {
-        let out = "    Name                   : Wi-Fi\n    SSID                   : VOUCHER-WIFI\n    Profile                : VOUCHER-WIFI\n    State                  : connected\n";
-        assert_eq!(parse_wlan_profile(out).as_deref(), Some("VOUCHER-WIFI"));
+        let out = "    Name                   : Wi-Fi\n    SSID                   : RANS VOUCHER\n    Profile                : RANS VOUCHER\n    State                  : connected\n";
+        assert_eq!(parse_wlan_profile(out).as_deref(), Some("RANS VOUCHER"));
         assert_eq!(parse_wlan_profile("    State : disconnected\n"), None);
         assert_eq!(parse_wlan_profile("    Profile : \n"), None);
     }
 
     #[test]
     fn reboot_due_once_after_down_threshold() {
-        // Ambang total ~3 menit putus (deklarasi
+        // Ambang Syahril: total ~3 menit putus (deklarasi
         // FAIL_THRESHOLD cek + REBOOT_AFTER_DOWN_CHECKS cek,
         // cek tiap 30 detik, + shutdown 30 detik).
         assert_eq!(REBOOT_AFTER_DOWN_CHECKS, 3);

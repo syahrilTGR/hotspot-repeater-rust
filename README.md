@@ -62,6 +62,14 @@ old hardware with old GPU drivers.
 - **Night schedule per device** — pause a MAC's internet on a daily
   window (default 22:00–06:00, wraps midnight) while its WiFi
   connection and DHCP lease stay intact.
+- **YouTube duration limit per device** — detects YouTube streaming
+  (DNS domains, TLS SNI, googlevideo traffic) and times only active
+  watching: session length, mandatory break, and a daily quota, all
+  configurable per device (default 30 min / 15 min / 4 h). When a
+  limit hits, the device's whole internet pauses and a local
+  "time to rest" page shows the remaining break; access returns
+  automatically, with tray notifications. Timers persist across
+  restarts.
 - **DNS modes** — Upstream (race the voucher DNS against public
   fallbacks), Adblock (AdGuard DNS), Family (Cloudflare for Families
   1.1.1.3), or Custom. Filtered modes are never raced against the

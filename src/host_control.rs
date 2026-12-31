@@ -89,6 +89,10 @@ pub fn run_control(
             service.set_night_schedules(schedules);
             summary_reply(service)
         }
+        ControlRequest::SetYoutubeLimits(limits) => {
+            service.set_youtube_limits(limits);
+            summary_reply(service)
+        }
         ControlRequest::StartConfig(cfg) => {
             if let Err(e) = cfg.validate_portal() {
                 return ControlResponse::err(format!(

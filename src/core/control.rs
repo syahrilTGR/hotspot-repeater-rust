@@ -23,6 +23,7 @@
 
 use super::config::{BandwidthLimit, Config, DnsMode};
 use super::schedule::NightSchedule;
+use super::ytlimit::YoutubeLimit;
 use std::net::Ipv4Addr;
 
 /// Nama named pipe kontrol (tanpa prefix `\\.\pipe\`).
@@ -60,6 +61,7 @@ pub enum ControlRequest {
     SetBandwidth(BandwidthLimit),
     SetDnsMode(DnsMode, Ipv4Addr),
     SetNightSchedules(Vec<NightSchedule>),
+    SetYoutubeLimits(Vec<YoutubeLimit>),
     /// Deploy `update`: exit service berikutnya mempertahankan
     /// radio broadcast + state running (runtime saja yang
     /// dilepas), service baru memulihkan orphan. Hanya service
@@ -88,6 +90,7 @@ impl ControlRequest {
             ControlRequest::SetBandwidth(_) => "set-bandwidth",
             ControlRequest::SetDnsMode(_, _) => "set-dns-mode",
             ControlRequest::SetNightSchedules(_) => "set-night-schedules",
+            ControlRequest::SetYoutubeLimits(_) => "set-youtube-limits",
             ControlRequest::PrepareUpdate => "prepare-update",
         }
     }
@@ -119,6 +122,9 @@ impl ControlRequest {
             }
             ControlRequest::SetNightSchedules(v) => {
                 json("set-night-schedules", v)
+            }
+            ControlRequest::SetYoutubeLimits(v) => {
+                json("set-youtube-limits", v)
             }
             other => other.verb().to_string(),
         }
@@ -172,6 +178,9 @@ impl ControlRequest {
             "set-night-schedules" => serde_json::from_str(payload)
                 .ok()
                 .map(ControlRequest::SetNightSchedules),
+            "set-youtube-limits" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetYoutubeLimits),
             _ => None,
         }
     }

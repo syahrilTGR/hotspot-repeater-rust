@@ -35,6 +35,9 @@ use crate::core::portal::{
     PORTAL_STATUS_FETCH_SECS,
 };
 use crate::core::control::{classify_health, Health};
+use crate::core::ytlimit::{
+    sanitized_youtube_limits, YoutubeLimit, YtEvent, YtTracker,
+};
 use crate::core::service_mode::RuntimeOwner;
 use crate::core::state::{
     block_sync_action, corrupt_quarantine_path, decide_retry, hotspot_subnet, merge_old_ics,
@@ -143,6 +146,15 @@ pub struct Service {
     paused: Vec<[u8; 6]>,
     /// Jadwal jam malam tersanitasi dari config/GUI.
     night_schedules: Vec<NightSchedule>,
+    /// Limit durasi YouTube per MAC tersanitasi config/GUI.
+    youtube_limits: Vec<YoutubeLimit>,
+    /// State timer limit YouTube (persisten ytlimit.json).
+    yt_tracker: YtTracker,
+    yt_last_tick: std::time::Instant,
+    /// Baseline delta download + byte googlevideo per MAC
+    /// untuk deteksi streaming aktif antar tick.
+    yt_prev_download: std::collections::HashMap<[u8; 6], u64>,
+    yt_prev_googlevideo: std::collections::HashMap<[u8; 6], u64>,
     /// MAC yang jadwalnya sedang di dalam jendela (hasil tick
     /// terakhir); pembeda transisi untuk log + tanda GUI.
     schedule_active_macs: std::collections::HashSet<[u8; 6]>,
@@ -365,6 +377,11 @@ impl Service {
             blacklist: Vec::new(),
             paused: Vec::new(),
             night_schedules: Vec::new(),
+            youtube_limits: Vec::new(),
+            yt_tracker: YtTracker::default(),
+            yt_last_tick: std::time::Instant::now(),
+            yt_prev_download: std::collections::HashMap::new(),
+            yt_prev_googlevideo: std::collections::HashMap::new(),
             schedule_active_macs: std::collections::HashSet::new(),
             bandwidth: BandwidthLimit::default(),
             ttl_normalize: true,
@@ -412,6 +429,17 @@ impl Service {
             portal: PortalMonitor::default(),
         };
         service.last_disk_state = service.persisted.clone();
+        // Timer limit YouTube lintas restart service/reboot:
+        // kuota harian tidak reset hanya karena deploy.
+        match std::fs::read_to_string(service.paths.dir.join("ytlimit.json")) {
+            Ok(text) => match serde_json::from_str::<YtTracker>(&text) {
+                Ok(tracker) => service.yt_tracker = tracker,
+                Err(e) => service.log(&format!(
+                    "PERINGATAN ytlimit.json tidak terbaca ({e}); timer YouTube mulai dari nol"
+                )),
+            },
+            Err(_) => {}
+        }
         // Jadwal jam malam dimuat sejak launch (bukan menunggu
         // Start) supaya tick snapshot + tanda GUI benar walau
         // hotspot belum jalan; Start memuat ulang dari config
@@ -420,6 +448,9 @@ impl Service {
             Ok(cfg) => {
                 if !cfg.night_schedules.is_empty() {
                     service.set_night_schedules(cfg.night_schedules.clone());
+                }
+                if !cfg.youtube_limits.is_empty() {
+                    service.set_youtube_limits(cfg.youtube_limits.clone());
                 }
                 service.set_portal_config(&cfg);
             }
@@ -501,6 +532,7 @@ impl Service {
         self.set_blacklist(cfg.blacklist.clone());
         self.set_paused(cfg.paused.clone());
         self.set_night_schedules(cfg.night_schedules.clone());
+        self.set_youtube_limits(cfg.youtube_limits.clone());
         self.set_bandwidth_limit(cfg.bandwidth_limit());
         self.set_ttl_normalize(cfg.ttl_normalize);
         let runtime_net = cfg.router_net_for_runtime();
@@ -1243,6 +1275,8 @@ impl Service {
                         .filter_map(|m| parse_mac(m)).collect();
                     self.night_schedules =
                         sanitized_schedules(&cfg.night_schedules);
+                    self.youtube_limits =
+                        sanitized_youtube_limits(&cfg.youtube_limits);
                     if self.night_schedules.len() != cfg.night_schedules.len() {
                         self.log(&format!(
                             "PERINGATAN {} jadwal jam malam config tidak valid/duplikat dibuang",
@@ -1492,7 +1526,7 @@ impl Service {
             self.stop_without_known_installed(restore)
         };
         // Verifikasi radio benar-benar mati: Keluar/Stop tidak
-        // boleh mengaku bersih selagi hotspot masih broadcast tanpa
+        // boleh mengaku bersih selagi SYH masih broadcast tanpa
         // runtime. Masih Started -> force_stop sekali lagi,
         // tetap Started -> Stop gagal terlihat, app tidak keluar
         // senyap. Status tidak terbaca tidak menggagalkan Stop
@@ -2845,11 +2879,177 @@ impl Service {
     /// refresh IP di runtime (pola pause manual yang sama).
     fn apply_effective_paused(&self) {
         if let Some(r) = &self.router {
-            r.set_paused(&effective_paused_macs(
+            let mut macs = effective_paused_macs(
                 &self.paused,
                 &self.night_schedules,
                 local_minutes_of_day(),
+            );
+            for mac in self.yt_limited_macs() {
+                if !macs.contains(&mac) {
+                    macs.push(mac);
+                }
+            }
+            r.set_paused(&macs);
+        }
+    }
+
+    fn yt_now_epoch() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn yt_limited_macs(&self) -> Vec<[u8; 6]> {
+        let now = Self::yt_now_epoch();
+        self.youtube_limits
+            .iter()
+            .filter(|l| l.enabled)
+            .filter_map(|l| l.mac_bytes())
+            .filter(|mac| {
+                self.yt_tracker
+                    .state_for(*mac)
+                    .and_then(|s| s.limited_remaining(now))
+                    .is_some()
+            })
+            .collect()
+    }
+
+    /// Terapkan limit YouTube baru ke runtime hidup.
+    pub fn set_youtube_limits(&mut self, limits: Vec<YoutubeLimit>) {
+        let sanitized = sanitized_youtube_limits(&limits);
+        if sanitized.len() != limits.len() {
+            self.log(&format!(
+                "PERINGATAN {} limit YouTube tidak valid/duplikat dibuang",
+                limits.len() - sanitized.len()
             ));
+        }
+        self.youtube_limits = sanitized;
+        self.log(&format!(
+            "limit YouTube diterapkan: {} perangkat",
+            self.youtube_limits.len()
+        ));
+        self.apply_effective_paused();
+    }
+
+    fn save_yt_tracker(&self) {
+        if let Ok(text) = serde_json::to_string(&self.yt_tracker) {
+            let _ = std::fs::write(self.paths.dir.join("ytlimit.json"), text);
+        }
+    }
+
+    /// Tick limit YouTube tiap snapshot (~5 detik): deteksi
+    /// streaming per MAC ter-limit dari sinyal runtime
+    /// (DNS/SNI/googlevideo), majukan timer, terapkan pause
+    /// + captive saat limit, pulihkan sesudah jeda/kuota.
+    fn tick_youtube_limits(
+        &mut self,
+        stats: &[([u8; 6], std::net::Ipv4Addr, Option<String>, u64, u64)],
+    ) {
+        if self.youtube_limits.iter().all(|l| !l.enabled) {
+            self.yt_last_tick = std::time::Instant::now();
+            return;
+        }
+        let dt = self.yt_last_tick.elapsed().as_secs().clamp(1, 15);
+        self.yt_last_tick = std::time::Instant::now();
+        let now = Self::yt_now_epoch();
+        let date = local_date().to_string();
+        let day_end = now + (1440 - local_minutes_of_day() as i64) * 60;
+        let signals = self.router.as_ref().map(|r| r.yt_signals());
+        let mut captive: std::collections::HashMap<std::net::Ipv4Addr, u64> =
+            std::collections::HashMap::new();
+        let mut changed = false;
+        for limit in self.youtube_limits.clone() {
+            if !limit.enabled {
+                continue;
+            }
+            let Some(mac) = limit.mac_bytes() else { continue };
+            let entry = stats.iter().find(|(m, _, _, _, _)| *m == mac);
+            let (ip, hostname, download) = match entry {
+                Some((_, ip, hostname, _, down)) => {
+                    (Some(*ip), hostname.clone(), *down)
+                }
+                None => (None, None, 0),
+            };
+            let download_delta = download
+                .saturating_sub(self.yt_prev_download.get(&mac).copied().unwrap_or(download));
+            self.yt_prev_download.insert(mac, download);
+            let mut active = false;
+            if let (Some(signals), Some(ip)) = (&signals, ip) {
+                let signals = signals.lock().unwrap_or_else(|e| e.into_inner());
+                let gv_total = signals.googlevideo_bytes_total(ip);
+                let gv_delta = gv_total.saturating_sub(
+                    self.yt_prev_googlevideo.get(&mac).copied().unwrap_or(gv_total),
+                );
+                self.yt_prev_googlevideo.insert(mac, gv_total);
+                active = signals.streaming_active(ip, gv_delta, download_delta);
+            }
+            let device = hostname
+                .clone()
+                .unwrap_or_else(|| format_mac(mac));
+            match self.yt_tracker.observe(&limit, &date, now, day_end, active, dt) {
+                Some(YtEvent::BreakStarted { remaining_secs }) => {
+                    changed = true;
+                    self.log(&format!(
+                        "limit YouTube {device} ({}): sesi {} menit penuh, jeda {} menit, internet device di-pause + halaman istirahat",
+                        format_mac(mac), limit.session_minutes, limit.break_minutes
+                    ));
+                    let _ = remaining_secs;
+                    self.pending_upstream_notifications.push(
+                        UpstreamNotification::YoutubeLimitReached {
+                            device: device.clone(),
+                            quota: false,
+                        },
+                    );
+                }
+                Some(YtEvent::QuotaReached) => {
+                    changed = true;
+                    self.log(&format!(
+                        "limit YouTube {device} ({}): kuota {} menit/hari habis, internet device di-pause sampai besok",
+                        format_mac(mac), limit.daily_minutes
+                    ));
+                    self.pending_upstream_notifications.push(
+                        UpstreamNotification::YoutubeLimitReached {
+                            device: device.clone(),
+                            quota: true,
+                        },
+                    );
+                }
+                Some(YtEvent::Recovered) => {
+                    changed = true;
+                    self.log(&format!(
+                        "limit YouTube {device} ({}): jeda/kuota selesai, akses pulih",
+                        format_mac(mac)
+                    ));
+                    self.pending_upstream_notifications.push(
+                        UpstreamNotification::YoutubeLimitRecovered {
+                            device: device.clone(),
+                        },
+                    );
+                }
+                None => {}
+            }
+            if let (Some(ip), Some(remaining)) = (
+                ip,
+                self.yt_tracker
+                    .state_for(mac)
+                    .and_then(|s| s.limited_remaining(now)),
+            ) {
+                captive.insert(ip, remaining);
+            }
+            if active {
+                changed = true;
+            }
+        }
+        while self.pending_upstream_notifications.len() > PENDING_NOTIFICATION_CAP {
+            self.pending_upstream_notifications.remove(0);
+        }
+        if let Some(router) = &self.router {
+            router.set_captive(captive);
+        }
+        self.apply_effective_paused();
+        if changed {
+            self.save_yt_tracker();
         }
     }
 
@@ -3208,6 +3408,7 @@ impl Service {
         // klien ARP tanpa lease ber-counter 0 dan akan
         // mereset baseline jadi hitung ganda.
         self.observe_usage(&router_stats);
+        self.tick_youtube_limits(&router_stats);
         if self.router.is_some() {
             for (mac, ip, hostname, up, down) in router_stats {
                 if let Some(c) = clients.iter_mut().find(|c| c.mac == mac || c.ip == ip) {
@@ -3220,7 +3421,7 @@ impl Service {
                         upload_bytes: up, download_bytes: down,
                         today_upload_bytes: 0, today_download_bytes: 0,
                         blacklisted: false, paused: false,
-                        night_schedule: None, schedule_active: false,
+                        night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None,
                     });
                 }
             }
@@ -3282,6 +3483,9 @@ impl Service {
                     paused: false,
                     night_schedule: None,
                     schedule_active: false,
+                    youtube_limit: None,
+                    youtube_limited_remaining_secs: None,
+                    youtube_used_today_minutes: None,
                 });
             }
         }
@@ -3303,6 +3507,22 @@ impl Service {
                     c.night_schedule = Some(schedule.window_label());
                     c.schedule_active =
                         self.schedule_active_macs.contains(&mac);
+                }
+            }
+        }
+        for limit in &self.youtube_limits {
+            if !limit.enabled {
+                continue;
+            }
+            if let Some(mac) = limit.mac_bytes() {
+                if let Some(c) = clients.iter_mut().find(|c| c.mac == mac) {
+                    c.youtube_limit = Some(limit.label());
+                    if let Some(state) = self.yt_tracker.state_for(mac) {
+                        c.youtube_limited_remaining_secs =
+                            state.limited_remaining(Self::yt_now_epoch());
+                        c.youtube_used_today_minutes =
+                            Some(state.used_today_secs / 60);
+                    }
                 }
             }
         }
@@ -3351,7 +3571,7 @@ impl Service {
             running: self.running,
             // Radio Started selalu bisa (dan saat Keluar wajib)
             // dimatikan, walau state persisten sudah absen:
-            // keluar app tidak boleh meninggalkan hotspot broadcast
+            // keluar app tidak boleh meninggalkan SYH broadcast
             // tanpa runtime/internet.
             can_stop: self.running
                 || hotspot_state == Some(2)

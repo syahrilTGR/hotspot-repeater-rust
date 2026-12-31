@@ -2,6 +2,7 @@
 
 use crate::core::portal::parse_portal_url;
 use crate::core::schedule::NightSchedule;
+use crate::core::ytlimit::YoutubeLimit;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -209,6 +210,12 @@ pub struct Config {
     /// aktif, MAC ikut ter-pause NAT (OR dengan `paused`),
     /// lease DHCP tetap utuh.
     pub night_schedules: Vec<NightSchedule>,
+    /// Limit durasi YouTube per MAC (sesi/jeda/kuota harian
+    /// menit). Config lama tanpa field ini = kosong. Limit
+    /// tercapai: seluruh internet device di-pause NAT +
+    /// halaman captive lokal waktunya istirahat.
+    #[serde(default)]
+    pub youtube_limits: Vec<YoutubeLimit>,
     /// Cegah Windows sleep selama Mode Router aktif.
     pub anti_sleep: bool,
     /// Matikan WLAN power saving (powercfg maksimum) saat Start.
@@ -274,6 +281,7 @@ impl Default for Config {
             blacklist: Vec::new(),
             paused: Vec::new(),
             night_schedules: Vec::new(),
+            youtube_limits: Vec::new(),
             anti_sleep: true,
             wlan_power_saving_off: true,
             notify_new_client: true,
@@ -537,6 +545,13 @@ mod tests {
                 enabled: true,
                 start: "22:00".into(),
                 end: "06:00".into(),
+            }],
+            youtube_limits: vec![YoutubeLimit {
+                mac: "AA-BB-CC-DD-EE-FF".into(),
+                enabled: true,
+                session_minutes: 30,
+                break_minutes: 15,
+                daily_minutes: 240,
             }],
             anti_sleep: false,
             wlan_power_saving_off: false,

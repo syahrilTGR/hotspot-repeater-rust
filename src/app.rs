@@ -4,7 +4,7 @@
 //! listbox) yang dirender GDI: tidak butuh OpenGL sama sekali.
 //! Ini pengganti GUI berbasis OpenGL sebelumnya, yang atlas
 //! font-nya tampil sebagai kotak-kotak di Intel HD Graphics
-//! generasi pertama laptop uji (OpenGL 2.1 driver tua). Perilaku
+//! generasi pertama (OpenGL 2.1 driver tua). Perilaku
 //! dipertahankan persis dari versi sebelumnya.
 //!
 //! UI tidak pernah memanggil API hotspot langsung: semua operasi
@@ -22,6 +22,7 @@ use crate::core::schedule::{
     DEFAULT_NIGHT_START,
 };
 use crate::core::i18n::{strings, Strings};
+use crate::core::ytlimit::YoutubeLimit;
 use crate::core::state::{
     start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS,
 };
@@ -160,6 +161,13 @@ const IDC_SCHEDULE_SET: i32 = 1045;
 const IDC_SCHEDULE_REMOVE: i32 = 1046;
 const IDC_SCHEDULE_LIST_LABEL: i32 = 1047;
 const IDC_SCHEDULE_LIST: i32 = 1048;
+const IDC_YT_LABEL: i32 = 1070;
+const IDC_YT_ENABLED: i32 = 1071;
+const IDC_YT_SESSION: i32 = 1072;
+const IDC_YT_BREAK: i32 = 1073;
+const IDC_YT_DAILY: i32 = 1074;
+const IDC_YT_SET: i32 = 1075;
+const IDC_YT_REMOVE: i32 = 1076;
 const IDC_DNS_MODE: i32 = 1049;
 const IDC_DNS_NOTE: i32 = 1050;
 const IDC_HISTORY: i32 = 1051;
@@ -263,6 +271,7 @@ enum Command {
     SetBandwidth(BandwidthLimit),
     SetDnsMode(DnsMode, std::net::Ipv4Addr),
     SetNightSchedules(Vec<NightSchedule>),
+    SetYoutubeLimits(Vec<YoutubeLimit>),
     Shutdown,
 }
 
@@ -399,6 +408,10 @@ fn worker_loop(
             }
             Ok(Command::SetNightSchedules(schedules)) => {
                 service.set_night_schedules(schedules);
+                send_snapshot(&mut service);
+            }
+            Ok(Command::SetYoutubeLimits(limits)) => {
+                service.set_youtube_limits(limits);
                 send_snapshot(&mut service);
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -678,6 +691,13 @@ fn remote_worker_loop(
                 send_snapshot(None);
                 last_refresh = Instant::now();
             }
+            Ok(Command::SetYoutubeLimits(limits)) => {
+                let _ = remote_command(ControlRequest::SetYoutubeLimits(
+                    limits,
+                ));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -765,6 +785,13 @@ struct Controls {
     schedule_remove: HWND,
     schedule_list_label: HWND,
     schedule_list: HWND,
+    yt_label: HWND,
+    yt_enabled: HWND,
+    yt_session: HWND,
+    yt_break: HWND,
+    yt_daily: HWND,
+    yt_set: HWND,
+    yt_remove: HWND,
     history_range_day: HWND,
     history_range_week: HWND,
     history_range_month: HWND,
@@ -860,6 +887,13 @@ impl Controls {
             schedule_remove: n,
             schedule_list_label: n,
             schedule_list: n,
+            yt_label: n,
+            yt_enabled: n,
+            yt_session: n,
+            yt_break: n,
+            yt_daily: n,
+            yt_set: n,
+            yt_remove: n,
             history_range_day: n,
             history_range_week: n,
             history_range_month: n,
@@ -878,7 +912,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 89] {
+    fn all(&self) -> [HWND; 96] {
         [
             self.heading,
             self.subtitle,
@@ -954,6 +988,13 @@ impl Controls {
             self.schedule_remove,
             self.schedule_list_label,
             self.schedule_list,
+            self.yt_label,
+            self.yt_enabled,
+            self.yt_session,
+            self.yt_break,
+            self.yt_daily,
+            self.yt_set,
+            self.yt_remove,
             self.history_range_day,
             self.history_range_week,
             self.history_range_month,
@@ -1008,6 +1049,7 @@ struct App {
     portal_status_url: String,
     portal_login_url: String,
     night_schedules: Vec<NightSchedule>,
+    youtube_limits: Vec<YoutubeLimit>,
     /// Mode DNS efektif yang ditampilkan combobox (config lama
     /// DNS eksplisit tampil Custom) + IP kustom yang
     /// dipertahankan selagi mode lain dipilih, supaya ganti
@@ -1026,6 +1068,7 @@ struct App {
     last_selected_client_mac: Option<String>,
     schedule_list_labels: Vec<String>,
     schedule_label_shown: String,
+    yt_label_shown: String,
     net: RouterNet,
     show_password: bool,
     config_error: Option<String>,
@@ -1174,6 +1217,7 @@ impl App {
             portal_status_url: cfg.portal_status_url,
             portal_login_url: cfg.portal_login_url,
             night_schedules: cfg.night_schedules,
+            youtube_limits: cfg.youtube_limits,
             dns_mode,
             custom_dns,
             dns_applied,
@@ -1181,6 +1225,7 @@ impl App {
             last_selected_client_mac: None,
             schedule_list_labels: Vec::new(),
             schedule_label_shown: String::new(),
+            yt_label_shown: String::new(),
             net: cfg.net,
             show_password: false,
             config_error,
@@ -1266,6 +1311,7 @@ impl App {
             portal_status_url: self.portal_status_url.clone(),
             portal_login_url: self.portal_login_url.clone(),
             night_schedules: self.night_schedules.clone(),
+            youtube_limits: self.youtube_limits.clone(),
             dns_mode: self.dns_mode,
             net: self.net.clone(),
         }
@@ -1388,6 +1434,7 @@ impl App {
         if !self.controls_created {
             return;
         }
+        self.load_yt_editor(mac);
         let entry = self
             .night_schedules
             .iter()
@@ -1458,6 +1505,45 @@ impl App {
         let _ = self
             .cmd_tx
             .send(Command::SetNightSchedules(self.night_schedules.clone()));
+        self.local_info = Some(self.t().saved.to_string());
+    }
+
+    fn load_yt_editor(&mut self, mac: &str) {
+        if !self.controls_created {
+            return;
+        }
+        let entry = self
+            .youtube_limits
+            .iter()
+            .find(|l| same_schedule_mac(&l.mac, mac));
+        let _guard = UpdateGuard::new();
+        match entry {
+            Some(entry) => {
+                set_checked(self.controls.yt_enabled, entry.enabled);
+                set_text(self.controls.yt_session, &entry.session_minutes.to_string());
+                set_text(self.controls.yt_break, &entry.break_minutes.to_string());
+                set_text(self.controls.yt_daily, &entry.daily_minutes.to_string());
+            }
+            None => {
+                set_checked(self.controls.yt_enabled, false);
+                set_text(self.controls.yt_session, "30");
+                set_text(self.controls.yt_break, "15");
+                set_text(self.controls.yt_daily, "240");
+            }
+        }
+    }
+
+    fn persist_yt_limits(&mut self, backup: Vec<YoutubeLimit>) {
+        self.sync_form_from_controls();
+        self.local_error = None;
+        self.save_config();
+        if self.local_error.is_some() {
+            self.youtube_limits = backup;
+            return;
+        }
+        let _ = self
+            .cmd_tx
+            .send(Command::SetYoutubeLimits(self.youtube_limits.clone()));
         self.local_info = Some(self.t().saved.to_string());
     }
 
@@ -1876,7 +1962,7 @@ impl App {
             self.request_stop();
         } else if self.snapshot.can_stop {
             // Radio/state masih ada tapi bukan Administrator:
-            // jangan keluar senyap meninggalkan hotspot broadcast
+            // jangan keluar senyap meninggalkan SYH broadcast
             // tanpa runtime. Tampilkan jendela + banner restart
             // as Administrator; Keluar sesudah itu mematikan
             // radio bersih dulu.
@@ -2060,45 +2146,62 @@ impl App {
                         if let Some(tray) = &self.tray {
                             let t = self.t();
                             for notification in &snapshot.upstream_notifications {
-                                let (title, body) = match notification {
+                                let (title, body): (String, String) = match notification {
                                     UpstreamNotification::Down {
                                         reconnecting: true,
                                     } => (
-                                        t.upstream_notify_down,
-                                        t.upstream_notify_down_reconnect,
+                                        t.upstream_notify_down.to_string(),
+                                        t.upstream_notify_down_reconnect.to_string(),
                                     ),
                                     UpstreamNotification::Down {
                                         reconnecting: false,
                                     } => (
-                                        t.upstream_notify_down,
-                                        t.upstream_notify_down_waiting,
+                                        t.upstream_notify_down.to_string(),
+                                        t.upstream_notify_down_waiting.to_string(),
                                     ),
                                     UpstreamNotification::Recovered => (
-                                        t.upstream_notify_recovered,
-                                        t.upstream_notify_recovered_body,
+                                        t.upstream_notify_recovered.to_string(),
+                                        t.upstream_notify_recovered_body.to_string(),
                                     ),
                                     UpstreamNotification::RebootScheduled => (
-                                        t.upstream_notify_reboot,
-                                        t.upstream_notify_reboot_scheduled,
+                                        t.upstream_notify_reboot.to_string(),
+                                        t.upstream_notify_reboot_scheduled.to_string(),
                                     ),
                                     UpstreamNotification::RebootHeld => (
-                                        t.upstream_notify_reboot,
-                                        t.upstream_notify_reboot_held,
+                                        t.upstream_notify_reboot.to_string(),
+                                        t.upstream_notify_reboot_held.to_string(),
                                     ),
                                     UpstreamNotification::PortalLoggedOut => (
-                                        t.portal_notify_logged_out,
-                                        t.portal_notify_logged_out_body,
+                                        t.portal_notify_logged_out.to_string(),
+                                        t.portal_notify_logged_out_body.to_string(),
                                     ),
                                     UpstreamNotification::PortalRecovered => (
-                                        t.portal_notify_recovered,
-                                        t.portal_notify_recovered_body,
+                                        t.portal_notify_recovered.to_string(),
+                                        t.portal_notify_recovered_body.to_string(),
                                     ),
                                     UpstreamNotification::PortalLoginFailed => (
-                                        t.portal_notify_failed,
-                                        t.portal_notify_failed_body,
+                                        t.portal_notify_failed.to_string(),
+                                        t.portal_notify_failed_body.to_string(),
+                                    ),
+                                    UpstreamNotification::YoutubeLimitReached {
+                                        device,
+                                        quota,
+                                    } => (
+                                        t.yt_notify_reached.to_string(),
+                                        if *quota {
+                                            format!("{device}: kuota YouTube hari ini habis, internet di-pause sampai besok.")
+                                        } else {
+                                            format!("{device}: sesi YouTube penuh, jeda istirahat dimulai.")
+                                        },
+                                    ),
+                                    UpstreamNotification::YoutubeLimitRecovered {
+                                        device,
+                                    } => (
+                                        t.yt_notify_recovered.to_string(),
+                                        format!("{device}: jeda selesai, internet pulih."),
                                     ),
                                 };
-                                tray.notify(title, body);
+                                tray.notify(&title, &body);
                             }
                         }
                     }
@@ -3144,8 +3247,36 @@ impl App {
             child | tab | vscroll | CBS_DROPDOWNLIST as u32
                 | CBS_HASSTRINGS as u32,
             IDC_SCHEDULE_LIST, f)?;
+        // Editor limit YouTube per perangkat terpilih:
+        // Aktif + menit sesi/jeda/kuota harian.
+        c.yt_label = self.create_control(
+            "STATIC", t.yt_label, child | SS_NOPREFIX,
+            IDC_YT_LABEL, self.font_small)?;
+        c.yt_enabled = self.create_control(
+            "BUTTON", t.schedule_enabled,
+            child | tab | BS_AUTOCHECKBOX as u32,
+            IDC_YT_ENABLED, f)?;
+        c.yt_session = self.create_control(
+            "EDIT", "30",
+            child | tab | border | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+            IDC_YT_SESSION, f)?;
+        c.yt_break = self.create_control(
+            "EDIT", "15",
+            child | tab | border | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+            IDC_YT_BREAK, f)?;
+        c.yt_daily = self.create_control(
+            "EDIT", "240",
+            child | tab | border | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+            IDC_YT_DAILY, f)?;
+        c.yt_set = self.create_control(
+            "BUTTON", t.schedule_set, child | tab, IDC_YT_SET, f)?;
+        c.yt_remove = self.create_control(
+            "BUTTON", t.schedule_remove, child | tab,
+            IDC_YT_REMOVE, f)?;
         // Dialog Riwayat: dua tabel ListView report-mode,
         // menggantikan MessageBox teks yang membungkus acak.
+        // ICC_DATE_CLASSES untuk DateTimePicker kalender
+        // pop-up tanggal Custom.
         unsafe {
             let icc = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -3348,7 +3479,7 @@ impl App {
         let footer_y = (client_h - s(8) - footer_h).max(y);
         // Di bawah tabel: blacklist/pause, editor jam malam,
         // daftar jadwal. Tabel menyerap sisanya.
-        let clients_h = (footer_y - s(106) - y).max(0);
+        let clients_h = (footer_y - s(140) - y).max(0);
         move_window(c.clients, x, y, w, clients_h, true);
         size_client_columns(c.clients, w, dpi);
         let row1 = y + clients_h + s(6);
@@ -3380,7 +3511,23 @@ impl App {
         move_window(c.schedule_set, sx, row2, s(84), s(28), true);
         sx += s(88);
         move_window(c.schedule_remove, sx, row2, s(84), s(28), true);
-        let row3 = row2 + s(34);
+        let row_yt = row2 + s(34);
+        let mut yx = x;
+        let yt_label_w = (w - s(370)).clamp(s(120), s(166));
+        move_window(c.yt_label, yx, row_yt + s(5), yt_label_w, s(18), true);
+        yx += yt_label_w + s(4);
+        move_window(c.yt_enabled, yx, row_yt, s(62), s(28), true);
+        yx += s(66);
+        move_window(c.yt_session, yx, row_yt, s(44), s(28), true);
+        yx += s(48);
+        move_window(c.yt_break, yx, row_yt, s(44), s(28), true);
+        yx += s(48);
+        move_window(c.yt_daily, yx, row_yt, s(54), s(28), true);
+        yx += s(58);
+        move_window(c.yt_set, yx, row_yt, s(84), s(28), true);
+        yx += s(88);
+        move_window(c.yt_remove, yx, row_yt, s(84), s(28), true);
+        let row3 = row_yt + s(34);
         move_window(c.schedule_list_label, x, row3 + s(5), s(120), s(18), true);
         // Tinggi combobox = tinggi dropdown-nya; tampilan
         // tertutup hanya sebaris, dropdown membuka ke bawah
@@ -3716,7 +3863,7 @@ impl App {
         // diperbarui -> sel yang sama ditulis ulang tanpa henti
         // -> stack overflow c00000fd, app tertutup sendiri
         // beberapa detik sesudah klien terhubung + traffic
-        // berubah (WER laptop uji 31 Des 06:24, ntdll). EN_CHANGE/
+        // berubah (WER 31 Des 06:24, ntdll). EN_CHANGE/
         // CBN_SELCHANGE sudah dijaga is_updating; refresh
         // bersarang sekarang ditolak di pintu yang sama.
         if is_updating() {
@@ -3953,6 +4100,20 @@ impl App {
                         if client.paused {
                             parts.push("pause".to_string());
                         }
+                        if let Some(label) = &client.youtube_limit {
+                            match client.youtube_limited_remaining_secs {
+                                Some(remaining) => parts.push(format!(
+                                    "{} istirahat {}m",
+                                    self.t().yt_status,
+                                    remaining.div_ceil(60)
+                                )),
+                                None => parts.push(format!(
+                                    "{} {label} ({}m)",
+                                    self.t().yt_status,
+                                    client.youtube_used_today_minutes.unwrap_or(0)
+                                )),
+                            }
+                        }
                         if let Some(window) = &client.night_schedule {
                             parts.push(format!(
                                 "{} {window}{}",
@@ -4068,6 +4229,20 @@ impl App {
             &mut self.schedule_label_shown,
             &schedule_label,
         );
+        let yt_label = match &self.schedule_target {
+            Some(mac) => {
+                let hostname = parse_mac(mac).and_then(|target| {
+                    self.snapshot
+                        .clients
+                        .iter()
+                        .find(|client| client.mac == target)
+                        .and_then(|client| client.hostname.as_deref())
+                });
+                schedule_editor_label(self.t().yt_label, mac, hostname)
+            }
+            None => self.t().yt_label.to_string(),
+        };
+        set_text_if_changed(c.yt_label, &mut self.yt_label_shown, &yt_label);
         // Daftar jadwal: bangun ulang hanya bila label berubah
         // (hostname bisa muncul belakangan), pilihan mengikuti
         // target editor.
@@ -4126,6 +4301,17 @@ impl App {
                 .any(|s| same_schedule_mac(&s.mac, target))
         });
         set_enabled(c.schedule_remove, target_has_schedule);
+        set_enabled(c.yt_enabled, schedule_editable);
+        set_enabled(c.yt_session, schedule_editable);
+        set_enabled(c.yt_break, schedule_editable);
+        set_enabled(c.yt_daily, schedule_editable);
+        set_enabled(c.yt_set, schedule_editable);
+        let target_has_yt = self.schedule_target.as_ref().is_some_and(|target| {
+            self.youtube_limits
+                .iter()
+                .any(|l| same_schedule_mac(&l.mac, target))
+        });
+        set_enabled(c.yt_remove, target_has_yt);
         set_checked(c.anti_sleep, self.anti_sleep);
         set_checked(c.wlan_ps, self.wlan_power_saving_off);
         set_checked(c.notify, self.notify_new_client);
@@ -4281,6 +4467,10 @@ impl App {
         set_text(c.schedule_set, t.schedule_set);
         set_text(c.schedule_remove, t.schedule_remove);
         set_text(c.schedule_list_label, t.schedule_list_label);
+        set_text(c.yt_enabled, t.schedule_enabled);
+        set_text(c.yt_set, t.schedule_set);
+        set_text(c.yt_remove, t.schedule_remove);
+        self.yt_label_shown.clear();
         self.schedule_list_labels.clear();
         self.schedule_label_shown.clear();
         set_text(c.qr_btn, t.qr_button);
@@ -4487,6 +4677,48 @@ impl App {
                         // target tetap supaya Terapkan bisa
                         // membuat jadwal baru untuk MAC yang sama.
                         set_checked(self.controls.schedule_enabled, false);
+                    }
+                }
+                self.refresh_ui();
+            }
+            (IDC_YT_SET, BN_CLICKED) => {
+                let Some(target) = self.schedule_target.clone() else {
+                    self.local_error =
+                        Some(self.t().schedule_pick_client.to_string());
+                    self.refresh_ui();
+                    return;
+                };
+                let parse = |hwnd: HWND| {
+                    get_text(hwnd).trim().parse::<u32>().ok()
+                };
+                let limit = YoutubeLimit {
+                    mac: target.clone(),
+                    enabled: is_checked(self.controls.yt_enabled),
+                    session_minutes: parse(self.controls.yt_session).unwrap_or(0),
+                    break_minutes: parse(self.controls.yt_break).unwrap_or(0),
+                    daily_minutes: parse(self.controls.yt_daily).unwrap_or(0),
+                };
+                if limit.validate().is_err() {
+                    self.local_error = Some(self.t().yt_invalid.to_string());
+                    self.refresh_ui();
+                    return;
+                }
+                let backup = self.youtube_limits.clone();
+                self.youtube_limits
+                    .retain(|l| !same_schedule_mac(&l.mac, &target));
+                self.youtube_limits.push(limit);
+                self.youtube_limits.sort_by(|a, b| a.mac.cmp(&b.mac));
+                self.persist_yt_limits(backup);
+                self.refresh_ui();
+            }
+            (IDC_YT_REMOVE, BN_CLICKED) => {
+                if let Some(target) = self.schedule_target.clone() {
+                    let backup = self.youtube_limits.clone();
+                    self.youtube_limits
+                        .retain(|l| !same_schedule_mac(&l.mac, &target));
+                    if self.youtube_limits.len() != backup.len() {
+                        self.persist_yt_limits(backup);
+                        set_checked(self.controls.yt_enabled, false);
                     }
                 }
                 self.refresh_ui();
@@ -5219,7 +5451,7 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
 
 /// Daftarkan class + buat jendela utama. Ukuran awal client
 /// 520x640 logis, dijepit ke area kerja layar (1280x800 scaling
-/// 125% di laptop uji: tinggi client yang muat lebih kecil, daftar
+/// 125%: tinggi client yang muat lebih kecil, daftar
 /// klien menyusut lewat layout).
 fn create_main_window(app: &mut App) -> Result<HWND, String> {
     let hmodule = unsafe { GetModuleHandleW(None) }

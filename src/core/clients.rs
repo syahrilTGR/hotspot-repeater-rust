@@ -96,6 +96,12 @@ pub struct Client {
     /// Jadwal sedang di dalam jendelanya sekarang: trafik NAT
     /// didrop walau `paused` manual false.
     pub schedule_active: bool,
+    /// Limit YouTube terkonfigurasi aktif ("30/15/240m").
+    pub youtube_limit: Option<String>,
+    /// Sedang jeda/kuota limit YouTube: sisa detik pause.
+    pub youtube_limited_remaining_secs: Option<u64>,
+    /// Menit YouTube terpakai hari ini (limit aktif saja).
+    pub youtube_used_today_minutes: Option<u64>,
 }
 
 impl Default for Client {
@@ -112,6 +118,9 @@ impl Default for Client {
             paused: false,
             night_schedule: None,
             schedule_active: false,
+            youtube_limit: None,
+            youtube_limited_remaining_secs: None,
+            youtube_used_today_minutes: None,
         }
     }
 }
@@ -163,7 +172,7 @@ pub fn parse_arp_entries(raw: &[(u32, [u8; 6], u32)], subnet: Ipv4Subnet) -> Vec
             {
                 return None;
             }
-            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false })
+            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None })
         })
         .collect();
     clients.sort_by_key(|c| c.ip);
@@ -203,7 +212,7 @@ pub fn parse_foreign_arp_entries(
             {
                 return None;
             }
-            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false })
+            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None })
         })
         .collect();
     clients.sort_by_key(|c| c.ip);
@@ -251,8 +260,8 @@ mod tests {
         assert_eq!(
             clients,
             vec![
-                Client { ip: Ipv4Addr::new(192, 168, 137, 5), mac: MAC_A, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false },
-                Client { ip: Ipv4Addr::new(192, 168, 137, 20), mac: MAC_B, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false },
+                Client { ip: Ipv4Addr::new(192, 168, 137, 5), mac: MAC_A, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None },
+                Client { ip: Ipv4Addr::new(192, 168, 137, 20), mac: MAC_B, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None },
             ]
         );
     }

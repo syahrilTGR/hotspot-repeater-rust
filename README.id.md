@@ -65,6 +65,13 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
 - **Jadwal jam malam per perangkat** — pause internet MAC pada jendela
   harian (default 22:00–06:00, melewati tengah malam) selagi koneksi
   WiFi dan lease DHCP-nya tetap utuh.
+- **Limit durasi YouTube per perangkat** — deteksi streaming YouTube
+  (domain DNS, SNI TLS, trafik googlevideo), timer hanya jalan saat
+  menonton aktif: durasi sesi, jeda wajib, kuota harian, semua dapat
+  diatur per perangkat (default 30 menit / 15 menit / 4 jam). Limit
+  tercapai = seluruh internet perangkat di-pause dan halaman lokal
+  "waktunya istirahat" menampilkan sisa jeda; pulih otomatis, ada
+  notifikasi tray. Timer persisten melewati restart.
 - **Mode DNS** — Upstream (race DNS voucher melawan fallback publik),
   Adblock (AdGuard DNS), Family (Cloudflare for Families 1.1.1.3),
   atau Custom. Mode terfilter tidak pernah di-race melawan DNS

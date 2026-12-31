@@ -4,6 +4,20 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- Per-device YouTube duration limit: streaming detection via DNS
+  domains, TLS SNI, and googlevideo traffic; the timer runs only
+  while watching is active. Session length, mandatory break, and
+  daily quota are configurable per device (default 30/15/240
+  minutes). On limit, the device's whole internet pauses, DNS is
+  redirected to a local "time to rest" page showing the remaining
+  break, access returns automatically, and tray notifications fire
+  on limit and recovery. Timer state persists across restarts so
+  the daily quota cannot be reset by restarting the service.
+
 ## [0.3.0] - 2026-12-31
 
 - Router Mode is now the sole DHCP server: Start turns off conflicting

@@ -7,6 +7,10 @@ use crate::core::router::{
     addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_forcerenew, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, NatOutcome, GATEWAY,
     NatCounters,
 };
+use crate::core::ytlimit::{
+    captive_dns_response, captive_page_html, parse_dns_question, parse_tls_sni,
+    YtSignals,
+};
 use std::ffi::CString;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +47,9 @@ impl Drop for WsaGuard {
 pub struct RouterRuntime {
     dhcp_server: Arc<std::sync::Mutex<DhcpServer>>,
     paused_macs: Arc<std::sync::Mutex<std::collections::HashSet<[u8;6]>>>,
+    /// Sinyal deteksi YouTube + peta captive limit durasi,
+    /// dibagi thread DNS/NAT/HTTP dan service.
+    yt_signals: Arc<std::sync::Mutex<YtSignals>>,
     nat: Arc<std::sync::Mutex<Nat>>,
     counters: Arc<std::sync::Mutex<NatCounters>>,
     stop: Arc<AtomicBool>,
@@ -217,8 +224,10 @@ impl RouterRuntime {
         if matches!(dns_mode, DnsMode::Adblock | DnsMode::Family) {
             log("DNS terfilter aktif tanpa DNS voucher: portal login                  voucher mungkin tidak muncul; login dulu dengan                  mode Upstream bila portal tidak terbuka".into());
         }
+        let yt_signals = Arc::new(std::sync::Mutex::new(YtSignals::default()));
         { let stop = stop.clone(); let dns_net = net.clone();
           let dns_candidates = dns_candidates.clone(); let log = log.clone();
+          let yt_signals = yt_signals.clone();
           threads.push(std::thread::spawn(move || {
             let _ = dns.set_read_timeout(Some(std::time::Duration::from_millis(500)));
             let dns = Arc::new(dns);
@@ -235,10 +244,28 @@ impl RouterRuntime {
                     let gw = dns_net.gateway_ip().unwrap_or(GATEWAY);
                     let from_hotspot = matches!(peer.ip(), std::net::IpAddr::V4(v) if v.octets()[..3] == gw.octets()[..3]);
                     if !from_hotspot || n < 12 { continue; }
+                    // Limit durasi YouTube: klien ter-captive
+                    // dibelokkan ke gateway (halaman istirahat),
+                    // query lain dicatat sinyal domainnya.
+                    if let std::net::IpAddr::V4(peer_ip) = peer.ip() {
+                        let question = parse_dns_question(&buf[..n]);
+                        let mut signals = yt_signals.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if signals.captive.contains_key(&peer_ip) {
+                            if let Some(resp) = captive_dns_response(&buf[..n], gw) {
+                                let _ = dns.send_to(&resp, peer);
+                            }
+                            continue;
+                        }
+                        if let Some((qname, _)) = &question {
+                            signals.note_domain(peer_ip, qname);
+                        }
+                    }
                     if in_flight.load(Ordering::Relaxed) >= 32 { continue; }
                     in_flight.fetch_add(1, Ordering::Relaxed);
                     let dns = dns.clone();
                     let in_flight = in_flight.clone();
+                    let yt_signals = yt_signals.clone();
                     let candidates = dns_candidates.lock()
                         .unwrap_or_else(|e| e.into_inner()).clone();
                     let query = buf[..n].to_vec();
@@ -264,6 +291,12 @@ impl RouterRuntime {
                                         let from_cand = matches!(from.ip(),
                                             std::net::IpAddr::V4(v) if candidates.contains(&v));
                                         if from_cand && dns_response_matches(&query, &rb[..m]) {
+                                            if let Some((qname, _)) =
+                                                parse_dns_question(&query) {
+                                                yt_signals.lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .note_dns_response(&qname, &rb[..m]);
+                                            }
                                             let _ = dns.send_to(&rb[..m], peer);
                                             break;
                                         }
@@ -287,6 +320,7 @@ impl RouterRuntime {
             Ok(listener) => {
                 let stop = stop.clone(); let dns_net = net.clone();
                 let dns_candidates = dns_candidates.clone(); let log = log.clone();
+                let yt_signals = yt_signals.clone();
                 threads.push(std::thread::spawn(move || {
                     let _ = listener.set_nonblocking(true);
                     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -301,6 +335,7 @@ impl RouterRuntime {
                                     || in_flight.load(Ordering::Relaxed) >= 32 { continue; }
                                 in_flight.fetch_add(1, Ordering::Relaxed);
                                 let in_flight = in_flight.clone();
+                                let yt_signals = yt_signals.clone();
                                 let candidates = dns_candidates.lock()
                                     .unwrap_or_else(|e| e.into_inner()).clone();
                                 std::thread::spawn(move || {
@@ -315,6 +350,22 @@ impl RouterRuntime {
                                         let mut query = vec![0u8; qlen];
                                         if qlen >= 12 && qlen <= 4096
                                             && stream.read_exact(&mut query).is_ok() {
+                                            // Captive limit YouTube via TCP DNS.
+                                            let captive_resp = match peer.ip() {
+                                                std::net::IpAddr::V4(peer_ip)
+                                                    if yt_signals.lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .captive.contains_key(&peer_ip) =>
+                                                {
+                                                    captive_dns_response(&query, gw)
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(resp) = captive_resp {
+                                                let _ = stream.write_all(
+                                                    &(resp.len() as u16).to_be_bytes());
+                                                let _ = stream.write_all(&resp);
+                                            } else {
                                             for cand in &candidates {
                                                 let addr = std::net::SocketAddr::from((*cand, 53));
                                                 let Ok(mut up) = std::net::TcpStream::connect_timeout(
@@ -336,6 +387,7 @@ impl RouterRuntime {
                                                     break;
                                                 }
                                             }
+                                            }
                                         }
                                     }
                                     in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -354,8 +406,81 @@ impl RouterRuntime {
                 "DNS TCP listener GAGAL bind 53 kode {}: {e}; UDP DNS tetap jalan",
                 e.raw_os_error().unwrap_or(0))),
         }
+        // HTTP captive limit YouTube: halaman istirahat di
+        // gateway:80. DNS klien ter-limit dibelokkan ke sini;
+        // generate_204 Android dijawab 200 HTML sehingga
+        // notifikasi captive portal membuka halaman ini.
+        // Bind gagal hanya terlog (port 80 dipakai lain):
+        // pause NAT tetap menegakkan limit.
+        {
+            let stop = stop.clone();
+            let yt_signals = yt_signals.clone();
+            let log = log.clone();
+            threads.push(std::thread::spawn(move || {
+                // IP gateway bisa belum siap/tentative saat
+                // runtime start (orphan recovery): retry bind
+                // sampai ~2 menit, bukan menyerah sekali.
+                let mut listener = None;
+                for attempt in 0..60 {
+                    match std::net::TcpListener::bind((gateway, 80)) {
+                        Ok(l) => {
+                            listener = Some(l);
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt == 59 {
+                                log(format!(
+                                    "HTTP captive GAGAL bind {gateway}:80 kode {}: {e}; pause NAT tetap jalan",
+                                    e.raw_os_error().unwrap_or(0)));
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let Some(listener) = listener else { return };
+                {
+                    let _ = listener.set_nonblocking(true);
+                    log(format!("HTTP captive limit YouTube hidup: {gateway}:80"));
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((mut stream, peer)) => {
+                                let yt_signals = yt_signals.clone();
+                                std::thread::spawn(move || {
+                                    use std::io::{Read, Write};
+                                    let _ = stream.set_read_timeout(
+                                        Some(std::time::Duration::from_secs(3)));
+                                    let mut buf = [0u8; 2048];
+                                    let _ = stream.read(&mut buf);
+                                    let remaining = match peer.ip() {
+                                        std::net::IpAddr::V4(ip) => yt_signals.lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .captive.get(&ip).copied().unwrap_or(900),
+                                        _ => 900,
+                                    };
+                                    let body = captive_page_html(remaining);
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                                        body.len(), body);
+                                    let _ = stream.write_all(resp.as_bytes());
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            Err(_) => std::thread::sleep(
+                                std::time::Duration::from_millis(200)),
+                        }
+                    }
+                    log("HTTP captive thread berhenti".into());
+                }
+            }));
+        }
         let mut runtime = Self {
             dhcp_server,
+            yt_signals,
             paused_macs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             nat: Arc::new(std::sync::Mutex::new(Nat::default())),
             counters: Arc::new(std::sync::Mutex::new(NatCounters::default())),
@@ -438,11 +563,12 @@ impl RouterRuntime {
             let stop = self.nat_stop.clone();
             let log = self.log.clone();
             let nat = self.nat.clone();
+            let yt_signals = self.yt_signals.clone();
             let counters = self.counters.clone();
             let (hotspot_idx, upstream_idx, upstream_ip, gateway, div) =
                 (self.hotspot_idx, self.upstream_idx, self.upstream_ip, self.gateway, self.div);
             self.nat_threads.push(std::thread::spawn(move || {
-                nat_loop(branch, stop, hotspot_idx, upstream_idx, upstream_ip, gateway, div, handle, cross_handle, nat, counters, log)
+                nat_loop(branch, stop, hotspot_idx, upstream_idx, upstream_ip, gateway, div, handle, cross_handle, nat, counters, yt_signals, log)
             }));
         }
         self.divert = vec![(self.div, fwd_handle), (self.div, net_handle)];
@@ -549,6 +675,18 @@ impl RouterRuntime {
     }
 
     pub fn gateway(&self) -> Ipv4Addr { self.gateway }
+
+    /// Sinyal deteksi YouTube bersama (service membaca
+    /// aktivitas streaming per IP klien tiap tick).
+    pub fn yt_signals(&self) -> Arc<std::sync::Mutex<YtSignals>> {
+        self.yt_signals.clone()
+    }
+
+    /// Peta captive limit YouTube: IP klien -> sisa detik.
+    /// Kosong = tidak ada yang ter-limit.
+    pub fn set_captive(&self, captive: std::collections::HashMap<Ipv4Addr, u64>) {
+        self.yt_signals.lock().unwrap_or_else(|e| e.into_inner()).captive = captive;
+    }
 
     /// Paksa klien subnet asing memperbarui lease:
     /// DHCPFORCERENEW broadcast keluar interface hotspot
@@ -741,6 +879,7 @@ fn nat_loop(
     cross_h: Handle,
     nat: Arc<std::sync::Mutex<Nat>>,
     counters: Arc<std::sync::Mutex<NatCounters>>,
+    yt_signals: Arc<std::sync::Mutex<YtSignals>>,
     log: Arc<dyn Fn(String) + Send + Sync>,
 ) {
     let mut buf = [0u8; 65535];
@@ -792,6 +931,26 @@ fn nat_loop(
                     log(format!("NAT sampel {:?}: inbound={} ifIdx={} len={}", class, inbound, ifidx, p.len()));
                 }
             }
+            // Deteksi YouTube: SNI TLS keluar (sebelum SNAT,
+            // src masih IP klien) + byte googlevideo masuk
+            // (sesudah DNAT di cabang bawah).
+            if class == NatClass::Snat && p.len() >= 20 && p[9] == 6 {
+                let ihl = ((p[0] & 0x0f) as usize) * 4;
+                if ihl >= 20 && p.len() > ihl + 20 {
+                    let dst_port = u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]);
+                    let tcp_hl = ((p[ihl + 12] >> 4) as usize) * 4;
+                    if dst_port == 443 && tcp_hl >= 20
+                        && p.len() > ihl + tcp_hl
+                        && p[ihl + tcp_hl] == 0x16 {
+                        if let Some(sni) = parse_tls_sni(&p[ihl + tcp_hl..]) {
+                            let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+                            yt_signals.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .note_domain(src, &sni);
+                        }
+                    }
+                }
+            }
             match class {
                 NatClass::Snat => {
                     match nat.lock().unwrap_or_else(|e| e.into_inner())
@@ -814,6 +973,17 @@ fn nat_loop(
                         .inbound_at(p, std::time::Instant::now()) {
                         NatOutcome::Translated => {
                             counters.lock().unwrap_or_else(|e| e.into_inner()).dnat += 1;
+                            // Pola trafik googlevideo: byte masuk
+                            // dari IP CDN terpetakan ke klien ini.
+                            if p.len() >= 20 {
+                                let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+                                let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
+                                let mut signals = yt_signals.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if signals.is_googlevideo_ip(src) {
+                                    signals.note_googlevideo_bytes(dst, p.len() as u64);
+                                }
+                            }
                             // DNAT via handle FORWARD IfIdx hotspot.
                             addr_redirect_cross(&mut addr, 1, hotspot_idx);
                             cross = true;
