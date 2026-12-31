@@ -14,5 +14,10 @@ pub mod hotspot;
 pub mod state;
 pub mod qr;
 pub mod router;
+pub mod schedule;
+pub mod service_mode;
+// Pemakai usage adalah service Windows; di Linux hanya tesnya.
+#[allow(dead_code)]
+pub mod usage;
 pub mod validate;
 pub mod watchdog;

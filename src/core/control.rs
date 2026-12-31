@@ -1,48 +1,177 @@
-//! Protokol kontrol CLI <-> instance GUI yang sedang jalan
-//! (named pipe di `win::control`). Satu baris perintah masuk,
-//! balasan teks multi-baris keluar, baris pertama `OK` atau
-//! `ERR <pesan>`. Logika murni di sini supaya teruji di Linux;
-//! transport pipe-nya di sisi Windows.
+//! Protokol kontrol CLI/GUI <-> pemilik runtime (named pipe di
+//! `win::control`). Satu baris perintah masuk, balasan teks
+//! multi-baris keluar, baris pertama `OK` atau `ERR <pesan>`.
+//! Logika murni di sini supaya teruji di Linux; transport
+//! pipe-nya di sisi Windows.
 //!
 //! Kenapa IPC wajib: runtime Mode Router (DHCP/DNS/NAT) hidup di
-//! proses GUI. CLI `start` proses terpisah yang langsung keluar
-//! membunuh runtime-nya sendiri dan meninggalkan radio Started
-//! tanpa DHCP/NAT (orphan buatan sendiri, klien stuck obtaining
-//! IP). CLI `stop` proses terpisah tidak menghentikan runtime
-//! GUI, dan pemulihan orphan GUI bisa menyalakan hotspot lagi
-//! sesudahnya. Deploy yang andal butuh perintah masuk ke proses
-//! pemilik runtime, bukan proses baru yang berebut.
+//! satu proses pemilik (service sejak fitur 6, GUI legacy bila
+//! service tidak terpasang). CLI `start` proses terpisah yang
+//! langsung keluar membunuh runtime-nya sendiri dan
+//! meninggalkan radio Started tanpa DHCP/NAT (orphan buatan
+//! sendiri, klien stuck obtaining IP). CLI `stop` proses
+//! terpisah tidak menghentikan runtime pemilik, dan pemulihan
+//! orphan pemilik bisa menyalakan hotspot lagi sesudahnya.
+//! Deploy yang andal butuh perintah masuk ke proses pemilik
+//! runtime, bukan proses baru yang berebut.
+//!
+//! Bentuk baris: `<verb>` atau `<verb> <payload-json-satu-baris>`.
+//! Verb lama (start/stop/restart/status/quit) tidak berubah;
+//! verb baru membawa snapshot/config/setting untuk GUI klien
+//! service. Payload JSON tidak mengandung newline (serde_json
+//! kompak), jadi satu baris tetap utuh.
+
+use super::config::{BandwidthLimit, Config, DnsMode};
+use super::schedule::NightSchedule;
+use std::net::Ipv4Addr;
 
 /// Nama named pipe kontrol (tanpa prefix `\\.\pipe\`).
 pub const PIPE_NAME: &str = "HotspotRepeaterControl";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlRequest {
+    /// Start dari config tersimpan milik pemilik runtime.
     Start,
     Stop,
     Restart,
     Status,
+    /// Legacy GUI: stop + GUI keluar. Service: stop hotspot
+    /// saja, proses service tetap hidup (CLI yang menghentikan
+    /// service lewat SCM bila memang mau exe bebas).
     Quit,
+    /// Snapshot GUI lengkap sebagai JSON (termasuk klien,
+    /// adapter, notifikasi tray yang mengantre). Menguras
+    /// antrean notifikasi pemilik: hanya GUI klien yang boleh
+    /// memanggil ini berkala, CLI status memakai `Status`.
+    Snapshot,
+    /// Start dengan config eksplisit dari GUI klien; pemilik
+    /// menyimpannya ke config-nya (ProgramData untuk service)
+    /// sebelum start, jadi setting GUI tidak split-brain.
+    StartConfig(Config),
+    /// Simpan config + terapkan setting hidup (blacklist,
+    /// pause, jadwal, bandwidth, DNS, notifikasi, reboot)
+    /// tanpa start/stop. Jalur tombol Simpan GUI klien.
+    ApplyConfig(Config),
+    SetAutostart(bool),
+    SetBlacklist(Vec<String>),
+    SetPaused(Vec<String>),
+    SetAutoReboot(bool),
+    SetNotifyUpstream(bool),
+    SetBandwidth(BandwidthLimit),
+    SetDnsMode(DnsMode, Ipv4Addr),
+    SetNightSchedules(Vec<NightSchedule>),
+    /// Deploy `update`: exit service berikutnya mempertahankan
+    /// radio broadcast + state running (runtime saja yang
+    /// dilepas), service baru memulihkan orphan. Hanya service
+    /// yang menghormati ini; GUI legacy menolak.
+    PrepareUpdate,
 }
 
 impl ControlRequest {
-    pub fn as_line(self) -> &'static str {
+    /// Kata kerja saja, untuk log/pesan timeout (payload config
+    /// mengandung passphrase, tidak pernah ikut terlog).
+    pub fn verb(&self) -> &'static str {
         match self {
             ControlRequest::Start => "start",
             ControlRequest::Stop => "stop",
             ControlRequest::Restart => "restart",
             ControlRequest::Status => "status",
             ControlRequest::Quit => "quit",
+            ControlRequest::Snapshot => "snapshot",
+            ControlRequest::StartConfig(_) => "start-config",
+            ControlRequest::ApplyConfig(_) => "apply-config",
+            ControlRequest::SetAutostart(_) => "set-autostart",
+            ControlRequest::SetBlacklist(_) => "set-blacklist",
+            ControlRequest::SetPaused(_) => "set-paused",
+            ControlRequest::SetAutoReboot(_) => "set-auto-reboot",
+            ControlRequest::SetNotifyUpstream(_) => "set-notify-upstream",
+            ControlRequest::SetBandwidth(_) => "set-bandwidth",
+            ControlRequest::SetDnsMode(_, _) => "set-dns-mode",
+            ControlRequest::SetNightSchedules(_) => "set-night-schedules",
+            ControlRequest::PrepareUpdate => "prepare-update",
+        }
+    }
+
+    pub fn as_line(&self) -> String {
+        fn json<T: serde::Serialize>(verb: &str, payload: &T) -> String {
+            // Serialisasi tipe-tipe ini tidak bisa gagal secara
+            // realistis; fallback payload kosong akan ditolak
+            // parse di seberang sebagai perintah tidak dikenal,
+            // bukan diam-diam menjalankan verb tanpa payload.
+            match serde_json::to_string(payload) {
+                Ok(text) => format!("{verb} {text}"),
+                Err(_) => format!("{verb} "),
+            }
+        }
+        match self {
+            ControlRequest::StartConfig(cfg) => json("start-config", cfg),
+            ControlRequest::ApplyConfig(cfg) => json("apply-config", cfg),
+            ControlRequest::SetAutostart(v) => json("set-autostart", v),
+            ControlRequest::SetBlacklist(v) => json("set-blacklist", v),
+            ControlRequest::SetPaused(v) => json("set-paused", v),
+            ControlRequest::SetAutoReboot(v) => json("set-auto-reboot", v),
+            ControlRequest::SetNotifyUpstream(v) => {
+                json("set-notify-upstream", v)
+            }
+            ControlRequest::SetBandwidth(v) => json("set-bandwidth", v),
+            ControlRequest::SetDnsMode(mode, ip) => {
+                json("set-dns-mode", &(*mode, ip.to_string()))
+            }
+            ControlRequest::SetNightSchedules(v) => {
+                json("set-night-schedules", v)
+            }
+            other => other.verb().to_string(),
         }
     }
 
     pub fn parse(line: &str) -> Option<Self> {
-        match line.trim().to_ascii_lowercase().as_str() {
+        let line = line.trim();
+        let (verb, payload) = match line.split_once(char::is_whitespace) {
+            Some((verb, payload)) => (verb, payload.trim()),
+            None => (line, ""),
+        };
+        // Verb tidak peka huruf; payload JSON peka huruf dan
+        // tidak boleh ikut di-lowercase (SSID/passphrase).
+        match verb.to_ascii_lowercase().as_str() {
             "start" => Some(ControlRequest::Start),
             "stop" => Some(ControlRequest::Stop),
             "restart" => Some(ControlRequest::Restart),
             "status" => Some(ControlRequest::Status),
             "quit" => Some(ControlRequest::Quit),
+            "snapshot" => Some(ControlRequest::Snapshot),
+            "prepare-update" => Some(ControlRequest::PrepareUpdate),
+            "start-config" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::StartConfig),
+            "apply-config" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::ApplyConfig),
+            "set-autostart" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetAutostart),
+            "set-blacklist" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetBlacklist),
+            "set-paused" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetPaused),
+            "set-auto-reboot" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetAutoReboot),
+            "set-notify-upstream" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetNotifyUpstream),
+            "set-bandwidth" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetBandwidth),
+            "set-dns-mode" => {
+                let (mode, ip): (DnsMode, String) =
+                    serde_json::from_str(payload).ok()?;
+                Some(ControlRequest::SetDnsMode(mode, ip.parse().ok()?))
+            }
+            "set-night-schedules" => serde_json::from_str(payload)
+                .ok()
+                .map(ControlRequest::SetNightSchedules),
             _ => None,
         }
     }
@@ -139,15 +268,62 @@ mod tests {
             ControlRequest::Restart,
             ControlRequest::Status,
             ControlRequest::Quit,
+            ControlRequest::Snapshot,
+            ControlRequest::PrepareUpdate,
         ] {
-            assert_eq!(ControlRequest::parse(req.as_line()), Some(req));
+            assert_eq!(ControlRequest::parse(&req.as_line()), Some(req.clone()));
             assert_eq!(
-                ControlRequest::parse(&format!("  {} \r\n", req.as_line().to_uppercase())),
+                ControlRequest::parse(&format!(
+                    "  {} \r\n",
+                    req.as_line().to_uppercase()
+                )),
                 Some(req)
             );
         }
         assert_eq!(ControlRequest::parse("mulai"), None);
         assert_eq!(ControlRequest::parse(""), None);
+    }
+
+    #[test]
+    fn payload_request_roundtrip_preserves_case() {
+        // Payload JSON peka huruf: SSID/passphrase tidak boleh
+        // ikut di-lowercase bersama verb.
+        let mut cfg = Config::default();
+        cfg.ssid = "RumahKeluarga".into();
+        cfg.passphrase = "KataSandiRahasia".into();
+        for req in [
+            ControlRequest::StartConfig(cfg.clone()),
+            ControlRequest::ApplyConfig(cfg),
+            ControlRequest::SetAutostart(true),
+            ControlRequest::SetBlacklist(vec!["AA-BB-CC-DD-EE-FF".into()]),
+            ControlRequest::SetPaused(vec![]),
+            ControlRequest::SetAutoReboot(false),
+            ControlRequest::SetNotifyUpstream(true),
+            ControlRequest::SetBandwidth(BandwidthLimit {
+                per_client_kbps: 2000,
+                total_kbps: 10000,
+                auto_fair: true,
+            }),
+            ControlRequest::SetDnsMode(
+                DnsMode::Family,
+                Ipv4Addr::new(192, 168, 50, 1),
+            ),
+            ControlRequest::SetNightSchedules(vec![NightSchedule {
+                mac: "AA-BB-CC-DD-EE-FF".into(),
+                enabled: true,
+                start: "22:00".into(),
+                end: "06:00".into(),
+            }]),
+        ] {
+            let line = req.as_line();
+            assert!(!line.contains('\n'), "payload harus satu baris: {line}");
+            assert_eq!(ControlRequest::parse(&line), Some(req));
+        }
+        // Payload rusak / verb tanpa payload ditolak, bukan
+        // dijalankan setengah.
+        assert_eq!(ControlRequest::parse("start-config {rusak"), None);
+        assert_eq!(ControlRequest::parse("start-config"), None);
+        assert_eq!(ControlRequest::parse("set-autostart mungkin"), None);
     }
 
     #[test]

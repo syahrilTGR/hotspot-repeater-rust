@@ -39,7 +39,7 @@ fn read_all(handle: HANDLE) -> Vec<u8> {
         match unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) } {
             Ok(()) if read > 0 => {
                 out.extend_from_slice(&buf[..read as usize]);
-                if out.len() > 64 * 1024 {
+                if out.len() > 1024 * 1024 {
                     break;
                 }
             }
@@ -58,7 +58,7 @@ fn read_line(handle: HANDLE) -> Vec<u8> {
         match unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) } {
             Ok(()) if read > 0 => {
                 out.extend_from_slice(&buf[..read as usize]);
-                if out.contains(&b'\n') || out.len() > 4096 {
+                if out.contains(&b'\n') || out.len() > 256 * 1024 {
                     break;
                 }
             }
@@ -205,6 +205,7 @@ pub fn send_control(
     request: ControlRequest,
     timeout: std::time::Duration,
 ) -> Result<Option<ControlResponse>, WinError> {
+    let verb = request.verb();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(send_control_blocking(request));
@@ -215,8 +216,8 @@ pub fn send_control(
             "pipe kontrol",
             0,
             format!(
-                "instance GUI tidak menjawab perintah {} dalam {} detik",
-                request.as_line(),
+                "pemilik runtime tidak menjawab perintah {} dalam {} detik",
+                verb,
                 timeout.as_secs()
             ),
         )),
@@ -245,7 +246,9 @@ fn send_control_blocking(
         match result {
             Ok(handle) => break handle,
             Err(e) => {
-                let code = e.code().0 as u32;
+                // HRESULT facility WIN32 (0x80070002/0x800700E7), bukan kode mentah 2/231.
+                let code =
+                    crate::win::win32_code_from_hresult(e.code().0 as u32);
                 // ERROR_FILE_NOT_FOUND (2): tidak ada server pipe.
                 if code == 2 {
                     return Ok(None);

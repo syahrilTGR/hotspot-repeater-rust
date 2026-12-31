@@ -251,7 +251,7 @@ impl WlanHostedNetwork for WinWlan {
         // tersimpan di profil hosted network Windows. Buffer wajib
         // passphrase + terminating NUL supaya dwKeyLength (diturunkan
         // crate windows dari panjang slice) = len+1 di range 9-64;
-        // len saja ditolak kode 87 (bukti lapangan laptop uji 30 Des 2026,
+        // len saja ditolak kode 87 (bukti lapangan 30 Des 2026,
         // lihat secondary_key_buffer di core).
         let key_buffer = secondary_key_buffer(passphrase);
         let rc = unsafe {

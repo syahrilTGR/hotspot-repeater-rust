@@ -21,6 +21,8 @@ pub mod router;
 pub mod power;
 #[cfg(windows)]
 pub mod control;
+#[cfg(windows)]
+pub mod scm;
 
 // Re-export adalah permukaan API untuk GUI Task 5; sebagian belum
 // dipakai CLI sehingga warning unused dimatikan di sini saja.
@@ -76,7 +78,9 @@ where
 }
 
 /// Satu adapter jaringan sebagaimana dilihat GUI/CLI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serialize: ikut snapshot pipe service -> GUI klien (fitur 6).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AdapterInfo {
     /// Nama koneksi (FriendlyName), mis. "Wi-Fi" atau
     /// "Local Area Connection* 2".
@@ -244,7 +248,7 @@ pub fn is_hosted_virtual_adapter(name: &str, description: &str) -> bool {
 }
 
 /// Jenis objek COM di dalam VARIANT hasil enumerasi ICS
-/// (`EnumEveryConnection` lewat IEnumVARIANT). Di lapangan laptop uji
+/// (`EnumEveryConnection` lewat IEnumVARIANT). Di lapangan
 /// itemnya VT_UNKNOWN, bukan VT_DISPATCH: mengambil IDispatch dari
 /// VARIANT itu gagal TYPE_E_TYPEMISMATCH (0x80028CA0) dan Start
 /// mati di tahap ICS. Keduanya sah dan sama-sama bisa di-QueryInterface
@@ -731,12 +735,71 @@ pub fn local_timestamp() -> String {
     )
 }
 
+/// Menit sejak tengah malam waktu lokal Windows (0..1440),
+/// untuk jadwal jam malam per perangkat.
+#[cfg(windows)]
+pub fn local_minutes_of_day() -> u16 {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    t.wHour * 60 + t.wMinute
+}
+
+/// Tanggal lokal Windows hari ini, kunci riwayat pemakaian
+/// harian. GetLocalTime yang sama dengan timestamp log dan
+/// jadwal jam malam, jadi batas hari konsisten di semua fitur.
+#[cfg(windows)]
+pub fn local_date() -> crate::core::usage::LocalDate {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    crate::core::usage::LocalDate::new(
+        t.wYear as i32,
+        t.wMonth as u32,
+        t.wDay as u32,
+    )
+    .unwrap_or(crate::core::usage::LocalDate {
+        year: 1970,
+        month: 1,
+        day: 1,
+    })
+}
+
 /// Penjaga instance tunggal GUI (mutex bernama). Autostart logon +
 /// klik manual tidak boleh menjalankan dua GUI/worker yang berebut
 /// start hotspot. Handle mutex sengaja dibiarkan hidup selama
 /// proses (dilepas OS saat proses mati, termasuk crash).
 /// `Ok(true)` = kita instance pertama; `Ok(false)` = sudah ada
 /// instance lain yang jalan.
+#[cfg(windows)]
+/// Probe pasif: GUI lain sedang jalan? (Mutex instance tunggal
+/// ada.) Dipakai `service install` supaya migrasi tidak balapan
+/// dengan GUI legacy yang pipe-nya sedang sibuk/tidak menjawab.
+/// Tidak mengambil mutex, hanya membuka yang sudah ada.
+#[cfg(windows)]
+pub fn gui_instance_running() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+    use windows::Win32::System::Threading::{
+        OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+    for name_str in [
+        "Global\\HotspotRepeaterSingleInstance",
+        "Local\\HotspotRepeaterSingleInstance",
+    ] {
+        let name: Vec<u16> = name_str.encode_utf16().chain([0]).collect();
+        match unsafe {
+            OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr()))
+        } {
+            Ok(handle) => {
+                let _ = unsafe { CloseHandle(handle) };
+                return true;
+            }
+            Err(e) if win32_code_from_hresult(e.code().0 as u32) == ERROR_ACCESS_DENIED.0 => {
+                return true;
+            }
+            Err(_) => {}
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 pub fn acquire_single_instance() -> Result<bool, WinError> {
     use windows::core::PCWSTR;
@@ -784,7 +847,7 @@ pub fn acquire_single_instance() -> Result<bool, WinError> {
                     }
                     return Ok(false);
                 }
-                Err(e) if e.code().0 as u32 == ERROR_ACCESS_DENIED.0 => {
+                Err(e) if win32_code_from_hresult(e.code().0 as u32) == ERROR_ACCESS_DENIED.0 => {
                     for h in held {
                         let _ = unsafe { CloseHandle(h) };
                     }
@@ -852,6 +915,25 @@ pub fn acquire_single_instance_retry(handoff: bool) -> Result<bool, WinError> {
         }
     }
     Ok(false)
+}
+
+/// MessageBox informasi biasa (mis. daftar riwayat pemakaian).
+#[cfg(windows)]
+pub fn show_info_message_box(title: &str, message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONINFORMATION, MB_OK,
+    };
+    let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let message_w: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
 }
 
 /// Kotak pesan error untuk kegagalan GUI yang tidak punya jendela/
@@ -1030,7 +1112,7 @@ mod tests {
 
     #[test]
     fn variant_object_kind_accepts_unknown_and_dispatch() {
-        // VT_UNKNOWN dari EnumEveryConnection di lapangan laptop uji:
+        // VT_UNKNOWN dari EnumEveryConnection di lapangan:
         // jalur IUnknown, bukan IDispatch (0x80028CA0 bila dipaksa).
         assert_eq!(variant_object_kind(13), VariantObjectKind::Unknown);
         assert_eq!(variant_object_kind(9), VariantObjectKind::Dispatch);
@@ -1353,6 +1435,32 @@ mod tests {
         assert_eq!(win32_code_from_hresult(0x8007_041B), 1051); // dependent services
         assert_eq!(win32_code_from_hresult(0x8004_0201), 0x8004_0201);
         assert_eq!(win32_code_from_hresult(5), 5);
+    }
+
+    #[test]
+    fn win32_code_from_hresult_maps_service_install_codes() {
+        // Regresi lapangan 31 Des: `service install` di mesin
+        // tanpa service gagal OpenServiceW 0x80070424 karena
+        // guard membandingkan HRESULT mentah ke 1060. Semua kode
+        // yang diguard di scm/control/win_service wajib terpetakan.
+        let cases = [
+            (0x8007_0424, 1060), // ERROR_SERVICE_DOES_NOT_EXIST
+            (0x8007_0431, 1073), // ERROR_SERVICE_EXISTS
+            (0x8007_0430, 1072), // ERROR_SERVICE_MARKED_FOR_DELETE
+            (0x8007_0420, 1056), // ERROR_SERVICE_ALREADY_RUNNING
+            (0x8007_0426, 1062), // ERROR_SERVICE_NOT_ACTIVE
+            (0x8007_0427, 1063), // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+            (0x8007_0005, 5),    // ERROR_ACCESS_DENIED
+            (0x8007_0002, 2),    // ERROR_FILE_NOT_FOUND (pipe)
+            (0x8007_00E7, 231),  // ERROR_PIPE_BUSY
+        ];
+        for (hresult, win32) in cases {
+            assert_eq!(
+                win32_code_from_hresult(hresult),
+                win32,
+                "HRESULT 0x{hresult:08X}"
+            );
+        }
     }
 
     #[test]

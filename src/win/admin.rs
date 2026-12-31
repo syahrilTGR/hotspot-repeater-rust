@@ -5,16 +5,19 @@ use crate::core::hotspot::WinError;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, IsWellKnownSid, TokenElevation, TokenUser,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, WinLocalSystemSid,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// True bila proses berjalan dengan token ter-elevasi (Administrator).
-/// Kegagalan API apa pun berarti "tidak terbukti admin" -> false,
-/// supaya GUI menawarkan restart as admin, bukan gagal diam-diam di
-/// tengah start.
+/// True bila proses berjalan dengan token ter-elevasi
+/// (Administrator) atau sebagai LocalSystem (proses service
+/// fitur 6: TokenElevation tidak dijamin terbaca elevated untuk
+/// SYSTEM, padahal haknya penuh). Kegagalan API apa pun berarti
+/// "tidak terbukti admin" -> false, supaya GUI menawarkan
+/// restart as admin, bukan gagal diam-diam di tengah start.
 pub fn is_admin() -> bool {
     unsafe {
         let mut token = HANDLE::default();
@@ -30,8 +33,26 @@ pub fn is_admin() -> bool {
             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
             &mut returned,
         );
+        if result.is_ok() && elevation.TokenIsElevated != 0 {
+            let _ = CloseHandle(token);
+            return true;
+        }
+        // LocalSystem: SID user token = S-1-5-18.
+        let mut buffer = [0u8; 256];
+        let mut returned = 0u32;
+        let result = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            buffer.len() as u32,
+            &mut returned,
+        );
+        let is_system = result.is_ok() && {
+            let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+            IsWellKnownSid(user.User.Sid, WinLocalSystemSid).as_bool()
+        };
         let _ = CloseHandle(token);
-        result.is_ok() && elevation.TokenIsElevated != 0
+        is_system
     }
 }
 

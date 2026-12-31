@@ -65,7 +65,10 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serialize/Deserialize: snapshot GUI dikirim lewat named pipe
+/// dari service ke GUI klien (fitur 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Client {
     pub ip: Ipv4Addr,
     pub mac: [u8; 6],
@@ -74,8 +77,43 @@ pub struct Client {
     pub upload_bytes: u64,
     /// Byte download (internet -> klien) terhitung NAT DNAT.
     pub download_bytes: u64,
+    /// Total upload perangkat ini hari ini (tanggal lokal,
+    /// lintas sesi Start/Stop) dari riwayat SQLite + delta
+    /// pending yang belum ter-flush. Diisi service; 0 bila
+    /// riwayat tidak tersedia.
+    pub today_upload_bytes: u64,
+    /// Total download perangkat ini hari ini, pasangan
+    /// `today_upload_bytes`.
+    pub today_download_bytes: u64,
     pub blacklisted: bool,
+    /// Pause manual saja (tombol Pause/Resume). Blokir jadwal
+    /// jam malam terpisah di bawah, supaya Resume manual tidak
+    /// dikira membuka blokir jadwal.
     pub paused: bool,
+    /// Jendela jadwal jam malam aktif-terkonfigurasi untuk MAC
+    /// ini ("22:00-06:00"), `None` bila tidak ada/mati.
+    pub night_schedule: Option<String>,
+    /// Jadwal sedang di dalam jendelanya sekarang: trafik NAT
+    /// didrop walau `paused` manual false.
+    pub schedule_active: bool,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self {
+            ip: Ipv4Addr::UNSPECIFIED,
+            mac: [0; 6],
+            hostname: None,
+            upload_bytes: 0,
+            download_bytes: 0,
+            today_upload_bytes: 0,
+            today_download_bytes: 0,
+            blacklisted: false,
+            paused: false,
+            night_schedule: None,
+            schedule_active: false,
+        }
+    }
 }
 
 /// Format byte ringkas untuk daftar klien: B/KB/MB/GB, 1 desimal
@@ -125,7 +163,7 @@ pub fn parse_arp_entries(raw: &[(u32, [u8; 6], u32)], subnet: Ipv4Subnet) -> Vec
             {
                 return None;
             }
-            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, blacklisted: false, paused: false })
+            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false })
         })
         .collect();
     clients.sort_by_key(|c| c.ip);
@@ -173,8 +211,8 @@ mod tests {
         assert_eq!(
             clients,
             vec![
-                Client { ip: Ipv4Addr::new(192, 168, 137, 5), mac: MAC_A, hostname: None, upload_bytes: 0, download_bytes: 0, blacklisted: false, paused: false },
-                Client { ip: Ipv4Addr::new(192, 168, 137, 20), mac: MAC_B, hostname: None, upload_bytes: 0, download_bytes: 0, blacklisted: false, paused: false },
+                Client { ip: Ipv4Addr::new(192, 168, 137, 5), mac: MAC_A, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false },
+                Client { ip: Ipv4Addr::new(192, 168, 137, 20), mac: MAC_B, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false },
             ]
         );
     }

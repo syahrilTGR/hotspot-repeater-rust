@@ -5,12 +5,16 @@
 //! tabel ARP untuk daftar klien. Tanpa driver kernel.
 //!
 //! Tanpa argumen: GUI native Win32 + tray. `--autostart` (dari Task
-//! Scheduler): GUI ke tray + nyalakan hotspot bila konfigurasi
-//! meminta. Subcommand CLI start/stop/restart/status/quit bicara
-//! ke instance GUI pemilik runtime lewat named pipe kontrol
-//! (lihat `core::control`): CLI tidak pernah membuat runtime
-//! kedua di prosesnya sendiri. Manifest requireAdministrator
-//! tertanam di exe; centang Compatibility tidak perlu.
+//! Scheduler): GUI ke tray (+ nyalakan hotspot bila konfigurasi
+//! meminta, mode legacy). `--service`: proses Windows Service
+//! LocalSystem pemilik runtime (fitur 6); GUI jadi klien pipe
+//! dan menutup GUI tidak mematikan hotspot. Tanpa service
+//! terpasang GUI tetap pemilik runtime legacy. Subcommand CLI
+//! start/stop/restart/status/quit bicara ke pemilik runtime
+//! lewat named pipe kontrol (lihat `core::control`): CLI tidak
+//! pernah membuat runtime kedua di prosesnya sendiri. Manifest
+//! requireAdministrator tertanam di exe; centang Compatibility
+//! tidak perlu.
 
 use std::process::ExitCode;
 
@@ -21,7 +25,13 @@ mod win;
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod cli_service;
+#[cfg(windows)]
+mod host_control;
+#[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod win_service;
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -39,6 +49,14 @@ enum Command {
     Quit,
     Clients,
     Autostart { enabled: Option<bool> },
+    /// Proses Windows Service (hanya dijalankan SCM).
+    ServiceRun,
+    Service(core::service_mode::ServiceAction),
+    /// Deploy swap exe minim jeda lewat service.
+    Update {
+        source: std::path::PathBuf,
+        windivert_dir: Option<std::path::PathBuf>,
+    },
     Help,
 }
 
@@ -47,22 +65,31 @@ fn usage() -> &'static str {
      \n\
      Pemakaian (exe requireAdministrator: UAC dari shortcut/terminal,\n\
      tanpa prompt dari Task Scheduler Highest):\n\
-     \x20 hotspot-repeater                 GUI + tray\n\
-     \x20 hotspot-repeater --autostart     GUI ke tray + start bila config meminta\n\
+     \x20 hotspot-repeater                 GUI + tray (klien bila service terpasang)\n\
+     \x20 hotspot-repeater --autostart     GUI ke tray (legacy: + start bila config meminta)\n\
      \x20 hotspot-repeater start [--ssid <SSID> --key <passphrase>] [--upstream <adapter>]\n\
-     \x20 hotspot-repeater stop            Stop hotspot (GUI tetap jalan)\n\
+     \x20 hotspot-repeater stop            Stop hotspot (service/GUI tetap jalan)\n\
      \x20 hotspot-repeater restart         Stop + Start bersih\n\
      \x20 hotspot-repeater status          Keadaan radio/runtime/state\n\
-     \x20 hotspot-repeater quit            Stop + keluar app (untuk deploy tukar exe)\n\
+     \x20 hotspot-repeater quit            Stop + keluar pemilik runtime (exe bebas diganti)\n\
      \x20 hotspot-repeater clients\n\
      \x20 hotspot-repeater autostart on|off|status\n\
+     \x20 hotspot-repeater service install|uninstall|start|stop|restart|status\n\
+     \x20 hotspot-repeater update <exe-baru> [--windivert-dir <folder>]\n\
      \n\
-     start/stop/restart/status/quit masuk ke instance GUI pemilik\n\
-     runtime lewat named pipe; start meluncurkan GUI dulu bila\n\
-     belum jalan dan hanya sukses bila hotspot terbukti sehat.\n\
+     Service (disarankan): `service install` memigrasi config ke\n\
+     %ProgramData%\\HotspotRepeater, memasang service AUTO\n\
+     LocalSystem pemilik runtime, GUI jadi klien (tutup GUI =\n\
+     hotspot tetap jalan). Deploy: `update <exe-baru>` staging +\n\
+     validasi dulu, swap saat service berhenti sebentar (radio\n\
+     tetap broadcast), rollback otomatis bila tidak sehat.\n\
+     Tanpa service: start/stop/restart/status/quit masuk ke GUI\n\
+     pemilik runtime lewat named pipe; start meluncurkan GUI dulu\n\
+     bila belum jalan. Hanya sukses bila hotspot terbukti sehat.\n\
      Exit code status: 0 sehat, 1 mati bersih, 2 setengah jadi.\n\
      SSID maks 32 byte. Passphrase WPA2 8-63 karakter.\n\
-     Config/state/log: %APPDATA%\\HotspotRepeater\\"
+     Config/state/log: %ProgramData%\\HotspotRepeater\\ sesudah\n\
+     service install, selain itu %APPDATA%\\HotspotRepeater\\"
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -89,6 +116,55 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("status") => Ok(Command::Status),
         Some("quit") => Ok(Command::Quit),
         Some("clients") => Ok(Command::Clients),
+        Some("--service") => {
+            if it.next().is_some() {
+                Err("--service tidak menerima argumen lain".into())
+            } else {
+                Ok(Command::ServiceRun)
+            }
+        }
+        Some("service") => match it.next().map(|s| s.as_str()) {
+            Some(action) => core::service_mode::ServiceAction::parse(action)
+                .map(Command::Service)
+                .ok_or_else(|| {
+                    format!(
+                        "service: aksi tidak dikenal: {action}                          (install|uninstall|start|stop|restart|status)"
+                    )
+                }),
+            None => Err(
+                "service butuh aksi: install|uninstall|start|stop|restart|status"
+                    .into(),
+            ),
+        },
+        Some("update") => {
+            let source = it
+                .next()
+                .cloned()
+                .ok_or_else(|| "update butuh path exe baru".to_string())?;
+            let mut windivert_dir = None;
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--windivert-dir" => {
+                        windivert_dir = Some(
+                            it.next()
+                                .cloned()
+                                .ok_or_else(|| {
+                                    "--windivert-dir butuh nilai".to_string()
+                                })?,
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "update: argumen tidak dikenal: {other}"
+                        ))
+                    }
+                }
+            }
+            Ok(Command::Update {
+                source: std::path::PathBuf::from(source),
+                windivert_dir: windivert_dir.map(std::path::PathBuf::from),
+            })
+        }
         Some("autostart") => match it.next().map(|s| s.as_str()) {
             Some("on") => Ok(Command::Autostart { enabled: Some(true) }),
             Some("off") => Ok(Command::Autostart { enabled: Some(false) }),
@@ -163,7 +239,13 @@ fn main() -> ExitCode {
 /// meninggalkan bukti apa pun di log (lapangan 31 Des). Hook ini
 /// menulis panic + thread + lokasi ke log app yang sama.
 fn install_panic_hook() {
-    let paths = core::state::AppPaths::from_env();
+    // Proses service menulis log ProgramData yang sama dengan
+    // host-nya, bukan AppData profil SYSTEM.
+    let paths = if std::env::args().any(|a| a == "--service") {
+        core::state::AppPaths::for_service()
+    } else {
+        core::state::AppPaths::from_env()
+    };
     let logger = core::state::Logger::new(paths.log);
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
@@ -190,22 +272,24 @@ fn install_panic_hook() {
     }));
 }
 
-/// CLI kontrol lewat named pipe ke instance GUI pemilik runtime.
-/// Start/stop tidak pernah membuat runtime kedua di proses CLI:
-/// proses CLI yang keluar akan membunuh runtime-nya sendiri dan
-/// meninggalkan radio Started tanpa DHCP/NAT.
+/// CLI kontrol lewat named pipe ke pemilik runtime (service
+/// bila terpasang, GUI legacy bila tidak). Start/stop tidak
+/// pernah membuat runtime kedua di proses CLI: proses CLI yang
+/// keluar akan membunuh runtime-nya sendiri dan meninggalkan
+/// radio Started tanpa DHCP/NAT.
 #[cfg(windows)]
 mod cli {
     use super::Command;
     use crate::core::config::Config;
     use crate::core::control::{health_exit_code, ControlRequest, Health};
     use crate::core::hotspot::WinError;
+    use crate::core::service_mode::{pipe_owner_from_status, RuntimeOwner};
     use crate::core::state::{hotspot_subnet, AppPaths};
     use crate::service::Service;
     use crate::win::control::send_control;
     use crate::win::{
-        adapter_ipv4_subnet, arp_clients, autostart_installed, hosted_adapter_index,
-        WinWlan,
+        adapter_ipv4_subnet, arp_clients, autostart_installed,
+        hosted_adapter_index, WinWlan,
     };
     use std::time::Duration;
 
@@ -216,9 +300,11 @@ mod cli {
 
     pub fn run(cmd: Command) -> Result<u8, WinError> {
         match cmd {
-            Command::Gui { autostart, handoff } => crate::app::run_gui(autostart, handoff)
-                .map(|()| 0)
-                .map_err(|e| WinError::new("GUI", 0, e)),
+            Command::Gui { autostart, handoff } => {
+                crate::app::run_gui(autostart, handoff)
+                    .map(|()| 0)
+                    .map_err(|e| WinError::new("GUI", 0, e))
+            }
             Command::Start { ssid, key, upstream } => {
                 start(ssid, key, upstream).map(|()| 0)
             }
@@ -228,12 +314,33 @@ mod cli {
             Command::Quit => quit().map(|()| 0),
             Command::Clients => clients().map(|()| 0),
             Command::Autostart { enabled } => autostart(enabled).map(|()| 0),
+            Command::ServiceRun => {
+                crate::win_service::run_service_dispatcher().map(|()| 0)
+            }
+            Command::Service(action) => {
+                crate::cli_service::service_action(action)
+            }
+            Command::Update { source, windivert_dir } => {
+                crate::cli_service::update(&source, windivert_dir.as_deref())
+                    .map(|()| 0)
+            }
             Command::Help => Ok(0),
         }
     }
 
-    /// Kirim perintah ke instance GUI; `Ok(None)` bila tidak ada
-    /// instance yang mendengarkan pipe.
+    /// Path data yang dibaca pemilik runtime: ProgramData bila
+    /// service terpasang (walau config migrasi belum ada),
+    /// selain itu resolusi env biasa.
+    fn effective_paths() -> AppPaths {
+        if crate::win::scm::service_installed() {
+            AppPaths::for_service()
+        } else {
+            AppPaths::from_env()
+        }
+    }
+
+    /// Kirim perintah ke pemilik runtime; `Ok(None)` bila tidak
+    /// ada yang mendengarkan pipe.
     fn control(
         request: ControlRequest,
     ) -> Result<Option<crate::core::control::ControlResponse>, WinError> {
@@ -251,10 +358,18 @@ mod cli {
         }
     }
 
+    fn pipe_owner() -> Option<RuntimeOwner> {
+        match control(ControlRequest::Status) {
+            Ok(Some(response)) => Some(pipe_owner_from_status(
+                response.ok,
+                &response.body,
+            )),
+            _ => None,
+        }
+    }
+
     /// Luncurkan GUI terpisah (autostart ke tray) dari exe yang
-    /// sama. Manifest requireAdministrator: dari terminal admin/
-    /// Task Scheduler Highest tidak ada prompt; dari terminal
-    /// biasa Windows memunculkan UAC untuk proses GUI ini.
+    /// sama, jalur legacy tanpa service.
     fn launch_gui() -> Result<(), WinError> {
         let exe = std::env::current_exe()
             .map_err(|e| WinError::new("luncurkan GUI", 0, e.to_string()))?;
@@ -265,8 +380,7 @@ mod cli {
             .map_err(|e| WinError::new("luncurkan GUI", 0, e.to_string()))
     }
 
-    /// Tunggu pipe kontrol menjawab status (GUI baru selesai
-    /// launch + pemulihan awal), maks ~60 detik.
+    /// Tunggu pipe kontrol menjawab status, maks ~60 detik.
     fn wait_for_instance() -> Result<bool, WinError> {
         for _ in 0..60 {
             if control(ControlRequest::Status)?.is_some() {
@@ -277,15 +391,42 @@ mod cli {
         Ok(false)
     }
 
+    /// Pastikan pemilik runtime hidup: service terpasang ->
+    /// start service; legacy -> luncurkan GUI.
+    fn ensure_owner() -> Result<(), WinError> {
+        if control(ControlRequest::Status)?.is_some() {
+            return Ok(());
+        }
+        if crate::win::scm::service_installed() {
+            println!("Service belum jalan; start service...");
+            crate::win::scm::start_service()?;
+        } else {
+            println!("Instance GUI belum jalan; meluncurkan GUI...");
+            launch_gui()?;
+        }
+        if wait_for_instance()? {
+            Ok(())
+        } else {
+            Err(WinError::new(
+                "start CLI",
+                0,
+                "pemilik runtime diluncurkan tapi pipe kontrol \
+                 tidak menjawab dalam 60 detik; periksa log di \
+                 folder data HotspotRepeater",
+            ))
+        }
+    }
+
     fn start(
         ssid: Option<String>,
         key: Option<String>,
         upstream: Option<String>,
     ) -> Result<(), WinError> {
-        let paths = AppPaths::from_env();
+        let paths = effective_paths();
         if ssid.is_some() || upstream.is_some() {
-            // Perbarui config tersimpan dulu; GUI/worker membaca
-            // config yang sama saat Start.
+            // Perbarui config pemilik runtime dulu (ProgramData
+            // untuk service); pemilik membaca config yang sama
+            // saat Start.
             let mut cfg = Config::load(&paths.config).unwrap_or_default();
             if let (Some(ssid), Some(key)) = (ssid, key) {
                 cfg.ssid = ssid;
@@ -301,29 +442,16 @@ mod cli {
         if let Some(response) = control(ControlRequest::Start)? {
             return print_response(response);
         }
-        // Tidak ada instance: luncurkan GUI, tunggu pipe hidup,
-        // lalu Start lewat pipe yang sama. CLI tidak membuat
-        // runtime sendiri yang mati saat proses ini keluar.
-        println!("Instance GUI belum jalan; meluncurkan GUI...");
-        launch_gui()?;
-        if !wait_for_instance()? {
-            return Err(WinError::new(
-                "start CLI",
-                0,
-                "GUI diluncurkan tapi pipe kontrol tidak menjawab dalam 60 detik; \
-                 periksa log %APPDATA%\\HotspotRepeater\\hotspot.log",
-            ));
-        }
-        // GUI autostart + pemulihan launch mungkin sudah
-        // menyalakan hotspot sendiri; Start kedua dari worker
-        // yang sama aman (state running terbukti sehat = OK,
-        // belum sehat = start bersih dijalankan).
+        ensure_owner()?;
+        // Auto-start pemilik + pemulihan launch mungkin sudah
+        // menyalakan hotspot sendiri; Start kedua aman (sehat =
+        // no-op OK, belum sehat = start bersih).
         match control(ControlRequest::Start)? {
             Some(response) => print_response(response),
             None => Err(WinError::new(
                 "start CLI",
                 0,
-                "instance GUI hilang lagi sebelum Start terkirim",
+                "pemilik runtime hilang lagi sebelum Start terkirim",
             )),
         }
     }
@@ -332,20 +460,37 @@ mod cli {
         if let Some(response) = control(ControlRequest::Restart)? {
             return print_response(response);
         }
-        // Tidak ada instance: restart = start bersih dari config.
+        // Tidak ada pemilik: restart = start bersih dari config
+        // (ensure_owner menyalakan service/GUI dulu).
         start(None, None, None)
     }
 
-    /// Stop/Quit tanpa instance: cleanup langsung radio/state
-    /// yatim (orphan sesudah proses mati). Ini satu-satunya
-    /// jalur CLI yang menyentuh Service langsung, dan hanya
-    /// untuk mematikan, tidak pernah menyalakan runtime.
+    /// Stop tanpa pemilik: cleanup langsung radio/state yatim.
+    /// Satu-satunya jalur CLI yang menyentuh Service langsung,
+    /// hanya untuk mematikan. Service yang prosesnya hidup tapi
+    /// pipe-nya mati TIDAK di-cleanup dari sini (berebut
+    /// runtime); error jelas lebih aman.
     fn control_or_cleanup(request: ControlRequest) -> Result<(), WinError> {
         if let Some(response) = control(request)? {
             return print_response(response);
         }
-        println!("Instance GUI tidak jalan; cleanup radio/state langsung...");
-        let mut service = Service::new(AppPaths::from_env());
+        if let Ok(Some(info)) = crate::win::scm::query_service() {
+            if info.state.process_alive() {
+                return Err(WinError::new(
+                    "kontrol CLI",
+                    0,
+                    format!(
+                        "service {} tapi pipe tidak menjawab; \
+                         tidak cleanup langsung supaya tidak berebut \
+                         runtime. Periksa log ProgramData, atau \
+                         `service restart`.",
+                        info.state.name()
+                    ),
+                ));
+            }
+        }
+        println!("Pemilik runtime tidak jalan; cleanup radio/state langsung...");
+        let mut service = Service::new(effective_paths());
         service.stop()?;
         let (_, summary) = service.status_summary();
         println!("{summary}");
@@ -353,34 +498,68 @@ mod cli {
     }
 
     fn quit() -> Result<(), WinError> {
-        if let Some(response) = control(ControlRequest::Quit)? {
-            print_response(response)?;
-            // Tunggu proses GUI benar-benar keluar (pipe hilang)
-            // supaya deploy bisa menukar exe tanpa file terkunci.
-            for _ in 0..30 {
-                match control(ControlRequest::Status)? {
-                    None => {
-                        println!("App sudah keluar; exe bebas diganti.");
-                        return Ok(());
-                    }
-                    // Worker sudah berhenti, GUI sedang menutup:
-                    // pipe menjawab error sampai proses benar-benar
-                    // keluar. Itu bukti quit berjalan, bukan macet.
-                    Some(r) if !r.ok && r.body.contains("worker GUI tidak jalan") => {
-                        println!("App sedang keluar; exe bebas diganti.");
-                        return Ok(());
-                    }
-                    Some(_) => {}
+        match pipe_owner() {
+            Some(RuntimeOwner::Service) => {
+                // Stop hotspot lewat pipe, lalu hentikan proses
+                // service lewat SCM: exe bebas diganti, sama
+                // seperti quit legacy. Deploy normal sekarang
+                // `update`, quit tetap jalan untuk skrip lama.
+                if let Some(response) = control(ControlRequest::Quit)? {
+                    print_response(response)?;
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                crate::win::scm::stop_service()?;
+                println!("Service sudah berhenti; exe bebas diganti.");
+                Ok(())
             }
-            return Err(WinError::new(
-                "quit CLI",
-                0,
-                "GUI menjawab quit tapi pipe masih hidup sesudah 30 detik",
-            ));
+            Some(RuntimeOwner::Gui) => {
+                if let Some(response) = control(ControlRequest::Quit)? {
+                    print_response(response)?;
+                    // Tunggu GUI benar-benar keluar (pipe hilang)
+                    // supaya deploy bisa menukar exe.
+                    for _ in 0..30 {
+                        match control(ControlRequest::Status)? {
+                            None => {
+                                println!("App sudah keluar; exe bebas diganti.");
+                                return Ok(());
+                            }
+                            Some(r)
+                                if !r.ok
+                                    && r.body
+                                        .contains("worker GUI tidak jalan") =>
+                            {
+                                println!(
+                                    "App sedang keluar; exe bebas diganti."
+                                );
+                                return Ok(());
+                            }
+                            Some(_) => {}
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    return Err(WinError::new(
+                        "quit CLI",
+                        0,
+                        "GUI menjawab quit tapi pipe masih hidup \
+                         sesudah 30 detik",
+                    ));
+                }
+                control_or_cleanup(ControlRequest::Quit)
+            }
+            None => {
+                // Pipe mati tapi service hidup: hentikan lewat
+                // SCM (host mematikan hotspot bersih).
+                if let Ok(Some(info)) = crate::win::scm::query_service() {
+                    if info.state.process_alive() {
+                        crate::win::scm::stop_service()?;
+                        println!(
+                            "Service sudah berhenti; exe bebas diganti."
+                        );
+                        return Ok(());
+                    }
+                }
+                control_or_cleanup(ControlRequest::Quit)
+            }
         }
-        control_or_cleanup(ControlRequest::Quit)
     }
 
     fn status() -> Result<u8, WinError> {
@@ -389,7 +568,6 @@ mod cli {
                 return Err(WinError::new("status CLI", 0, response.body));
             }
             println!("{}", response.body);
-            // Exit code dari baris keadaan di badan balasan.
             let health = if response.body.contains("keadaan=sehat") {
                 Health::Healthy
             } else if response.body.contains("keadaan=mati bersih") {
@@ -399,27 +577,66 @@ mod cli {
             };
             return Ok(health_exit_code(health));
         }
-        // Tanpa instance GUI runtime pasti tidak jalan; radio
-        // Started dalam keadaan ini adalah orphan setengah jadi.
-        println!("Instance GUI tidak jalan (pipe kontrol tidak menjawab).");
-        let mut service = Service::new(AppPaths::from_env());
+        let service_info = crate::win::scm::query_service().ok().flatten();
+        match &service_info {
+            Some(info) => println!(
+                "Pipe kontrol tidak menjawab. Service: {} start={} pid={}",
+                info.state.name(),
+                crate::core::service_mode::start_type_name(info.start_type),
+                info.pid
+            ),
+            None => println!(
+                "Pemilik runtime tidak jalan (pipe kontrol tidak \
+                 menjawab, service tidak terpasang)."
+            ),
+        }
+        let mut service = Service::new(effective_paths());
         let (health, summary) = service.status_summary();
         println!("{summary}");
+        // Service hidup tapi pipe mati selalu setengah jadi,
+        // apa pun kata radio/state.
+        if service_info
+            .as_ref()
+            .map(|info| info.state.process_alive())
+            .unwrap_or(false)
+        {
+            return Ok(health_exit_code(Health::HalfBroken));
+        }
         Ok(health_exit_code(health))
     }
 
     fn autostart(enabled: Option<bool>) -> Result<(), WinError> {
         match enabled {
             None => {
+                match crate::win::scm::query_service()? {
+                    Some(info) => println!(
+                        "Autostart service HotspotRepeater: {} (start={})",
+                        info.state.name(),
+                        crate::core::service_mode::start_type_name(
+                            info.start_type
+                        )
+                    ),
+                    None => println!(
+                        "Service HotspotRepeater: tidak terpasang \
+                         (mode GUI legacy)"
+                    ),
+                }
                 let installed = autostart_installed()?;
                 println!(
-                    "Autostart (Task Scheduler HotspotRepeater): {}",
+                    "Autostart GUI tray (Task Scheduler HotspotRepeater): {}",
                     if installed { "terpasang" } else { "tidak terpasang" }
                 );
                 Ok(())
             }
             Some(enabled) => {
-                let mut service = Service::new(AppPaths::from_env());
+                // Lewat pipe bila pemilik jalan (cache snapshot
+                // GUI ikut segar); langsung bila tidak.
+                if let Some(response) =
+                    control(ControlRequest::SetAutostart(enabled))?
+                {
+                    return print_response(response);
+                }
+                let mut service = Service::new(effective_paths());
                 service.set_autostart(enabled)?;
                 if let Some(info) = service.snapshot().info {
                     println!("{info}");
@@ -551,6 +768,48 @@ mod tests {
         // --ssid tanpa --key tetap ditolak.
         assert!(parse_args(&args(&["start", "--ssid", "X"])).is_err());
         assert!(parse_args(&args(&["start", "--key", "password123"])).is_err());
+    }
+
+    #[test]
+    fn parse_service_and_update_commands() {
+        use crate::core::service_mode::ServiceAction;
+        assert_eq!(parse_args(&args(&["--service"])).unwrap(), Command::ServiceRun);
+        assert!(parse_args(&args(&["--service", "extra"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["service", "install"])).unwrap(),
+            Command::Service(ServiceAction::Install)
+        );
+        assert_eq!(
+            parse_args(&args(&["service", "status"])).unwrap(),
+            Command::Service(ServiceAction::Status)
+        );
+        assert!(parse_args(&args(&["service"])).is_err());
+        assert!(parse_args(&args(&["service", "pasang"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["update", r"D:\baru\hotspot-repeater.exe"]))
+                .unwrap(),
+            Command::Update {
+                source: std::path::PathBuf::from(
+                    r"D:\baru\hotspot-repeater.exe"
+                ),
+                windivert_dir: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "update",
+                "baru.exe",
+                "--windivert-dir",
+                r"D:\baru",
+            ]))
+            .unwrap(),
+            Command::Update {
+                source: std::path::PathBuf::from("baru.exe"),
+                windivert_dir: Some(std::path::PathBuf::from(r"D:\baru")),
+            }
+        );
+        assert!(parse_args(&args(&["update"])).is_err());
+        assert!(parse_args(&args(&["update", "baru.exe", "--aneh"])).is_err());
     }
 
     #[test]

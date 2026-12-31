@@ -25,6 +25,132 @@ pub const REBOOT_AFTER_DOWN_CHECKS: u32 = 20;
 /// Upstream yang memang mati (voucher habis) tidak boleh
 /// membuat laptop reboot berulang-ulang.
 pub const REBOOT_COOLDOWN_SECS: u64 = 6 * 60 * 60;
+/// Debounce notifikasi tray anti-flap: deklarasi putus baru
+/// yang muncul <5 menit sesudah deklarasi putus sebelumnya
+/// tidak diballoon lagi dan memperpanjang jendela debounce
+/// (link yang bolak-balik putus-pulih tiap beberapa menit
+/// cukup dilaporkan sekali sampai stabil >5 menit), dan
+/// pulihnya
+/// episode yang ditekan itu juga tidak diballoon supaya tidak
+/// ada "pulih" tanpa "putus" sebelumnya. Watchdog sendiri
+/// sudah menahan deklarasi ~90 detik (3 probe gagal), jadi
+/// jendela ini hanya memotong pengulangan antar-episode.
+pub const NOTIFY_FLAP_COOLDOWN_SECS: u64 = 5 * 60;
+
+/// Satu balloon tray upstream yang layak ditampilkan GUI.
+/// Dibuat [`UpstreamNotifyTracker`] dari transisi watchdog;
+/// GUI hanya memilih teks i18n per varian. Serialize: notifikasi
+/// ikut snapshot pipe service -> GUI klien (fitur 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum UpstreamNotification {
+    /// Baru dinyatakan putus. `reconnecting` = asosiasi Wi-Fi
+    /// ikut putus dan profil tersimpan dicoba disambung ulang;
+    /// false = masih terasosiasi, menunggu gateway/DNS tanpa
+    /// disconnect agresif (sesi voucher).
+    Down { reconnecting: bool },
+    /// Pulih sesudah episode yang dinotifikasi.
+    Recovered,
+    /// Eskalasi reboot otomatis terjadwal (30 detik, bisa
+    /// dibatalkan `shutdown /a`).
+    RebootScheduled,
+    /// Eskalasi reboot jatuh tempo tapi ditahan config
+    /// `auto_reboot` mati / cooldown anti-loop.
+    RebootHeld,
+}
+
+/// Penentu murni balloon tray upstream: sekali per transisi,
+/// tanpa spam reconnect berkala, dengan debounce flap.
+/// `enabled` = config `notify_upstream`; `now_secs` jam
+/// monotonik pemanggil (detik sejak service hidup), disuntik
+/// supaya teruji tanpa tidur.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamNotifyTracker {
+    /// Jangkar debounce: deklarasi putus terakhir yang
+    /// dinotifikasi ATAU ditekan debounce.
+    flap_anchor_secs: Option<u64>,
+    episode_down_notified: bool,
+    episode_reboot_notified: bool,
+}
+
+impl UpstreamNotifyTracker {
+    /// Transisi dinyatakan putus (`WatchdogAction::DeclaredDown`).
+    pub fn on_declared_down(
+        &mut self,
+        now_secs: u64,
+        enabled: bool,
+        reconnecting: bool,
+    ) -> Option<UpstreamNotification> {
+        self.episode_down_notified = false;
+        self.episode_reboot_notified = false;
+        if !enabled {
+            return None;
+        }
+        if let Some(anchor) = self.flap_anchor_secs {
+            if now_secs.saturating_sub(anchor) < NOTIFY_FLAP_COOLDOWN_SECS {
+                // Flap berlanjut: jendela debounce diperpanjang
+                // dari deklarasi ini, bukan dari notifikasi
+                // pertama, supaya pasangan balloon tidak muncul
+                // lagi tiap jendela lewat selagi link belum stabil.
+                self.flap_anchor_secs = Some(now_secs);
+                return None;
+            }
+        }
+        self.flap_anchor_secs = Some(now_secs);
+        self.episode_down_notified = true;
+        Some(UpstreamNotification::Down { reconnecting })
+    }
+
+    /// Transisi pulih (`WatchdogAction::Recovered`). Hanya
+    /// diballoon bila episode ini memang pernah dinotifikasi
+    /// (putus atau eskalasi reboot), dan notifikasi masih
+    /// aktif saat pulih.
+    pub fn on_recovered(&mut self, enabled: bool) -> Option<UpstreamNotification> {
+        let notified = self.episode_down_notified || self.episode_reboot_notified;
+        self.episode_down_notified = false;
+        self.episode_reboot_notified = false;
+        if enabled && notified {
+            Some(UpstreamNotification::Recovered)
+        } else {
+            None
+        }
+    }
+
+    /// Eskalasi reboot (`WatchdogAction::RebootDue` sesudah
+    /// keputusan config/cooldown service). Sekali per episode
+    /// dan menembus debounce flap: reboot yang benar-benar
+    /// terjadwal tidak boleh senyap hanya karena link sempat
+    /// flap beberapa menit sebelumnya, dan ambangnya sendiri
+    /// (10 menit putus beruntun) sudah anti-spam.
+    pub fn on_reboot_escalation(
+        &mut self,
+        enabled: bool,
+        scheduled: bool,
+    ) -> Option<UpstreamNotification> {
+        if !enabled || self.episode_reboot_notified {
+            return None;
+        }
+        self.episode_reboot_notified = true;
+        Some(if scheduled {
+            UpstreamNotification::RebootScheduled
+        } else {
+            UpstreamNotification::RebootHeld
+        })
+    }
+
+    /// Episode berakhir tanpa pulih (Stop/adopsi state luar):
+    /// lupakan tanda episode, tapi ingatan debounce flap
+    /// dipertahankan.
+    pub fn clear_episode(&mut self) {
+        self.episode_down_notified = false;
+        self.episode_reboot_notified = false;
+    }
+
+    /// Reset penuh saat Start/Stop: sesi hotspot baru mulai
+    /// bersih, termasuk ingatan debounce.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchdogAction {
@@ -219,8 +345,8 @@ mod tests {
 
     #[test]
     fn parse_profile_from_netsh() {
-        let out = "    Name                   : Wi-Fi\n    SSID                   : HOME WIFI\n    Profile                : HOME WIFI\n    State                  : connected\n";
-        assert_eq!(parse_wlan_profile(out).as_deref(), Some("HOME WIFI"));
+        let out = "    Name                   : Wi-Fi\n    SSID                   : VOUCHER CONTOH\n    Profile                : VOUCHER CONTOH\n    State                  : connected\n";
+        assert_eq!(parse_wlan_profile(out).as_deref(), Some("VOUCHER CONTOH"));
         assert_eq!(parse_wlan_profile("    State : disconnected\n"), None);
         assert_eq!(parse_wlan_profile("    Profile : \n"), None);
     }
@@ -253,6 +379,100 @@ mod tests {
             again = w.observe(false);
         }
         assert_eq!(again, WatchdogAction::RebootDue);
+    }
+
+    #[test]
+    fn notify_down_once_then_recovered_once() {
+        let mut t = UpstreamNotifyTracker::default();
+        assert_eq!(
+            t.on_declared_down(1_000, true, true),
+            Some(UpstreamNotification::Down { reconnecting: true })
+        );
+        // Reconnect berkala selama putus bukan notifikasi:
+        // tidak ada API untuk itu, dan pulih hanya sekali.
+        assert_eq!(t.on_recovered(true), Some(UpstreamNotification::Recovered));
+        assert_eq!(t.on_recovered(true), None);
+    }
+
+    #[test]
+    fn notify_flap_suppresses_repeat_pair_within_cooldown() {
+        let mut t = UpstreamNotifyTracker::default();
+        assert!(t.on_declared_down(0, true, false).is_some());
+        assert_eq!(t.on_recovered(true), Some(UpstreamNotification::Recovered));
+        // Putus lagi 2 menit kemudian: pasangan putus+pulih
+        // ditekan seluruhnya, bukan pulih yatim.
+        assert_eq!(t.on_declared_down(120, true, false), None);
+        assert_eq!(t.on_recovered(true), None);
+        // Deklarasi yang ditekan memperpanjang debounce: 5
+        // menit sesudah notifikasi pertama tapi baru 3 menit
+        // sesudah flap terakhir tetap ditekan.
+        assert_eq!(
+            t.on_declared_down(NOTIFY_FLAP_COOLDOWN_SECS, true, false),
+            None
+        );
+        assert_eq!(t.on_recovered(true), None);
+        // Stabil melewati cooldown dari flap terakhir:
+        // episode baru dilaporkan lagi.
+        assert_eq!(
+            t.on_declared_down(
+                NOTIFY_FLAP_COOLDOWN_SECS * 2,
+                true,
+                false
+            ),
+            Some(UpstreamNotification::Down { reconnecting: false })
+        );
+        assert_eq!(t.on_recovered(true), Some(UpstreamNotification::Recovered));
+    }
+
+    #[test]
+    fn notify_disabled_never_emits_and_no_orphan_recovery() {
+        let mut t = UpstreamNotifyTracker::default();
+        assert_eq!(t.on_declared_down(0, false, true), None);
+        // Diaktifkan di tengah episode: pulihnya tetap senyap
+        // karena putusnya tidak pernah dinotifikasi.
+        assert_eq!(t.on_recovered(true), None);
+        // Dimatikan sebelum pulih: pulih juga senyap.
+        assert!(t.on_declared_down(10_000, true, true).is_some());
+        assert_eq!(t.on_recovered(false), None);
+        assert_eq!(t.on_reboot_escalation(false, true), None);
+    }
+
+    #[test]
+    fn notify_reboot_escalation_distinct_once_and_bypasses_flap() {
+        let mut t = UpstreamNotifyTracker::default();
+        assert!(t.on_declared_down(0, true, false).is_some());
+        assert_eq!(t.on_recovered(true), Some(UpstreamNotification::Recovered));
+        // Episode flap: putus ditekan, tapi eskalasi reboot
+        // 10 menit kemudian tetap dilaporkan, sekali saja.
+        assert_eq!(t.on_declared_down(120, true, false), None);
+        assert_eq!(
+            t.on_reboot_escalation(true, false),
+            Some(UpstreamNotification::RebootHeld)
+        );
+        assert_eq!(t.on_reboot_escalation(true, true), None);
+        // Pulih sesudah eskalasi tetap menutup episode walau
+        // putusnya ditekan debounce.
+        assert_eq!(t.on_recovered(true), Some(UpstreamNotification::Recovered));
+        // Episode berikutnya boleh eskalasi terjadwal lagi.
+        assert!(t.on_declared_down(10_000, true, true).is_some());
+        assert_eq!(
+            t.on_reboot_escalation(true, true),
+            Some(UpstreamNotification::RebootScheduled)
+        );
+    }
+
+    #[test]
+    fn notify_reset_and_clear_episode() {
+        let mut t = UpstreamNotifyTracker::default();
+        assert!(t.on_declared_down(0, true, true).is_some());
+        // Stop di tengah episode: tidak ada pulih yatim, tapi
+        // debounce flap masih ingat notifikasi terakhir.
+        t.clear_episode();
+        assert_eq!(t.on_recovered(true), None);
+        assert_eq!(t.on_declared_down(60, true, true), None);
+        // Reset penuh (Start sesi baru) membersihkan debounce.
+        t.reset();
+        assert!(t.on_declared_down(60, true, true).is_some());
     }
 
     #[test]

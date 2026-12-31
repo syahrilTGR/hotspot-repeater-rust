@@ -1,7 +1,8 @@
 //! Mode Router murni: DHCP, DNS forwarder decision, NAT IPv4.
 //! Socket/WinDivert di lapisan Windows; logika paket di sini teruji Linux.
 use std::collections::{HashMap, HashSet};
-use crate::core::config::RouterNet;
+use crate::core::config::{BandwidthLimit, DnsMode, RouterNet};
+use std::time::{Duration, Instant};
 use std::net::Ipv4Addr;
 
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(192,168,50,1);
@@ -183,6 +184,12 @@ impl DhcpServer {
 }
 
 impl DhcpServer {
+    /// Ganti DNS opsi 6 untuk lease baru/renew berikutnya
+    /// (mode DNS diganti live). Lease yang sudah jalan
+    /// mempertahankan DNS lamanya sampai renew/reconnect.
+    pub fn set_dns(&mut self, dns: Ipv4Addr) {
+        self.net.dns = dns.to_string();
+    }
     pub fn set_blacklist(&mut self, macs: &[[u8;6]]) {
         self.blacklist = macs.iter().copied().collect();
     }
@@ -215,17 +222,46 @@ pub fn dhcp_msg_name(t:u8)->&'static str{match t{1=>"DISCOVER",2=>"OFFER",3=>"RE
 /// dengan retry, langsung gagal terlihat di log.
 pub fn dhcp_send_retryable(code:i32)->bool{ matches!(code,10049|10050|10051|10065) }
 
-/// Kandidat DNS upstream untuk forwarder lokal, urutan prioritas:
-/// DNS adapter upstream Wi-Fi dulu (voucher: 10.10.0.1 — portal
-/// sering hanya mengizinkan DNS-nya sendiri / membelokkan DNS
-/// publik, jadi query pertama klien ke 1.1.1.1 bisa timeout dan
-/// captive check Android membaca "no internet" di koneksi
-/// pertama), lalu fallback publik. DNS eksplisit di Pengaturan
-/// (bukan gateway) dihormati sendirian. Kandidat di subnet
-/// hotspot/gateway/unspecified dibuang supaya tidak loop.
-pub fn dns_candidates(shared_dns:Ipv4Addr, gateway:Ipv4Addr,
+/// Resolver Adblock: AdGuard DNS (blokir iklan/tracker).
+pub const DNS_ADBLOCK: [Ipv4Addr; 2] =
+    [Ipv4Addr::new(94,140,14,14), Ipv4Addr::new(94,140,15,15)];
+/// Resolver Family: Cloudflare for Families malware+dewasa.
+/// Pasangannya 1.0.0.3 (se-policy), BUKAN 1.1.1.2 yang hanya
+/// memblokir malware: race melawan resolver yang lebih longgar
+/// membypass filter dewasa tiap jawaban longgar menang.
+pub const DNS_FAMILY: [Ipv4Addr; 2] =
+    [Ipv4Addr::new(1,1,1,3), Ipv4Addr::new(1,0,0,3)];
+
+/// Kandidat DNS untuk forwarder lokal menurut mode Pengaturan.
+///
+/// - Adblock/Family: HANYA pasangan resolver terfilter itu,
+///   di-race sesamanya. DNS upstream voucher dan fallback
+///   publik TIDAK ikut: jawaban tak-terfilter yang menang race
+///   membuat filter tidak berlaku. Harga yang disadari:
+///   captive portal voucher yang hanya menjawab lewat DNS-nya
+///   sendiri bisa tidak muncul (login dulu mode Upstream).
+/// - Custom: IP eksplisit `shared_dns` sendirian. Custom =
+///   gateway tidak masuk akal sebagai resolver (loop), jadi
+///   jatuh ke race Upstream di bawah.
+/// - Upstream (bawaan): DNS adapter upstream Wi-Fi dulu
+///   (voucher: 10.10.0.1 — portal sering hanya mengizinkan
+///   DNS-nya sendiri / membelokkan DNS publik, jadi query
+///   pertama klien ke 1.1.1.1 bisa timeout dan captive check
+///   Android membaca "no internet" di koneksi pertama), lalu
+///   fallback publik 1.1.1.1/8.8.8.8. Config lama tanpa
+///   dns_mode tapi DNS eksplisit bukan gateway dibaca Custom
+///   (DnsMode::effective), jadi perilaku lamanya utuh.
+/// Kandidat race Upstream di subnet hotspot/gateway/
+/// unspecified dibuang supaya tidak loop.
+pub fn dns_candidates(mode:DnsMode, shared_dns:Ipv4Addr, gateway:Ipv4Addr,
                       upstream_dns:&[Ipv4Addr]) -> Vec<Ipv4Addr> {
-    if shared_dns!=gateway { return vec![shared_dns]; }
+    match mode.effective(shared_dns, gateway) {
+        DnsMode::Adblock => return DNS_ADBLOCK.to_vec(),
+        DnsMode::Family => return DNS_FAMILY.to_vec(),
+        DnsMode::Custom if shared_dns != gateway => return vec![shared_dns],
+        // Custom = gateway / Upstream: race di bawah.
+        DnsMode::Custom | DnsMode::Upstream => {}
+    }
     let mut out:Vec<Ipv4Addr>=Vec::new();
     for ip in upstream_dns.iter().copied()
         .chain([Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]) {
@@ -338,18 +374,40 @@ pub fn classify(p:&[u8], public:Ipv4Addr, gateway:Ipv4Addr)->NatClass{
 }
 
 #[derive(Default,Debug,Clone,Copy,PartialEq,Eq)]
-pub struct NatCounters{pub recv:u64,pub fwd_recv:u64,pub net_recv:u64,pub snat:u64,pub dnat:u64,pub no_map:u64,pub drop:u64,pub send_ok:u64,pub send_fail:u64}
+pub struct NatCounters{pub recv:u64,pub fwd_recv:u64,pub net_recv:u64,pub snat:u64,pub dnat:u64,pub no_map:u64,pub drop:u64,pub rate_limited:u64,pub send_ok:u64,pub send_fail:u64}
 impl NatCounters{
     pub fn summary(&self)->String{
-        format!("NAT counter: recv={} fwd={} net={} snat={} dnat={} no_map={} drop={} send_ok={} send_fail={}",
-            self.recv,self.fwd_recv,self.net_recv,self.snat,self.dnat,self.no_map,self.drop,self.send_ok,self.send_fail)
+        format!("NAT counter: recv={} fwd={} net={} snat={} dnat={} no_map={} drop={} rate_limited={} send_ok={} send_fail={}",
+            self.recv,self.fwd_recv,self.net_recv,self.snat,self.dnat,self.no_map,self.drop,self.rate_limited,self.send_ok,self.send_fail)
     }
 }
 
 #[derive(Clone,Copy,PartialEq,Eq,Hash)]
 struct Key{proto:u8,ip:Ipv4Addr,port:u16}
+/// Jendela klien dianggap aktif untuk pembagian Auto-Fair:
+/// IP yang mencoba trafik NAT (lolos atau kena limit) dalam
+/// jendela ini ikut membagi total; yang diam lebih lama
+/// jatahnya kembali ke klien lain.
+pub const BANDWIDTH_ACTIVE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Hasil terjemahan NAT. `NoMap` (balasan bukan mapping kita,
+/// trafik host sendiri) wajib di-reinject apa adanya oleh
+/// lapisan WinDivert, sedangkan `Drop`/`RateLimited` wajib
+/// dibuang: paket download ter-limit/ter-pause yang di-reinject
+/// tanpa DNAT akan mendarat di stack host sendiri (dst IP
+/// publik, port NAT) dan bisa memicu RST ke server.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NatOutcome { Translated, NoMap, Drop, RateLimited }
+
+/// Token bucket per IP per arah. Token boleh negatif (utang)
+/// sesudah paket lebih besar dari kapasitas burst lolos dari
+/// bucket penuh, supaya paket jumbo tidak macet selamanya di
+/// rate rendah; utang dibayar refill berikutnya.
+#[derive(Clone,Copy)]
+struct TokenBucket { tokens: f64, last: Instant }
+
 #[derive(Default)]
-pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr> }
+pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant> }
 fn csum(data:&[u8])->u16{let mut s=0u32;let mut i=0;while i+1<data.len(){s+=u16::from_be_bytes([data[i],data[i+1]]) as u32;i+=2;}if i<data.len(){s+=(data[i] as u32)<<8;}while s>>16!=0{s=(s&0xffff)+(s>>16);}!(s as u16)}
 fn fix_checksums(p:&mut [u8]){let ihl=(p[0]&15) as usize*4;p[10]=0;p[11]=0;let c=csum(&p[..ihl]);p[10..12].copy_from_slice(&c.to_be_bytes());
  let proto=p[9]; if proto==6||proto==17 {let off=ihl;let coff=if proto==6{16}else{6};if p.len()>=off+coff+2{p[off+coff]=0;p[off+coff+1]=0;
@@ -372,6 +430,59 @@ impl Nat {
     pub fn set_paused_ips(&mut self, ips: &[Ipv4Addr]) {
         self.paused_ips = ips.iter().copied().collect();
     }
+    /// Terapkan limit bandwidth baru ke runtime hidup. Bucket
+    /// dan daftar klien aktif dibuang: rate baru mulai dari
+    /// burst penuh, bukan mewarisi utang/token rate lama.
+    /// Limit tidak valid (config edit tangan) fail-open jadi
+    /// mati, bukan mengunci internet semua klien; service
+    /// mencatat peringatannya di log.
+    pub fn set_bandwidth_limit(&mut self, limit: BandwidthLimit) {
+        self.bandwidth = if limit.validate().is_ok() {
+            limit
+        } else {
+            BandwidthLimit::default()
+        };
+        self.bandwidth_up.clear();
+        self.bandwidth_down.clear();
+        self.bandwidth_seen.clear();
+    }
+    #[cfg(test)]
+    pub fn bandwidth_limit(&self) -> BandwidthLimit { self.bandwidth }
+
+    /// Token bucket satu paket. Burst = 250 ms rate efektif,
+    /// dijepit 4 KiB..256 KiB: cukup untuk beberapa paket MTU
+    /// di rate terendah, tidak jadi ledakan panjang di rate
+    /// tinggi. Paket yang tidak lolos dibuang (bukan diantre):
+    /// TCP/QUIC klien menurunkan rate sendiri dari drop ini,
+    /// sama seperti policer router pada umumnya.
+    fn rate_allow(&mut self, ip: Ipv4Addr, download: bool, len: usize, now: Instant) -> bool {
+        if !self.bandwidth.is_enabled() { return true; }
+        let active = if self.bandwidth.auto_fair {
+            self.bandwidth_seen.insert(ip, now);
+            self.bandwidth_seen.retain(|_, seen| {
+                now.saturating_duration_since(*seen) <= BANDWIDTH_ACTIVE_WINDOW
+            });
+            self.bandwidth_seen.len()
+        } else { 1 };
+        let Some(rate_bps) = self.bandwidth.effective_rate_bps(active) else {
+            return true;
+        };
+        let rate_bytes = rate_bps as f64 / 8.0;
+        let capacity = (rate_bytes * 0.25).clamp(4096.0, 262144.0);
+        let buckets = if download { &mut self.bandwidth_down } else { &mut self.bandwidth_up };
+        let bucket = buckets.entry(ip)
+            .or_insert(TokenBucket { tokens: capacity, last: now });
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.last = now;
+        bucket.tokens = (bucket.tokens + elapsed * rate_bytes).min(capacity);
+        if bucket.tokens >= len as f64 || bucket.tokens >= capacity {
+            bucket.tokens -= len as f64;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Total byte per IP klien: (upload SNAT, download DNAT).
     pub fn traffic_snapshot(&self) -> Vec<(Ipv4Addr,u64,u64)> {
         let mut v: Vec<_> = self.traffic.iter()
@@ -379,12 +490,17 @@ impl Nat {
         v.sort_by_key(|(ip,_,_)| *ip);
         v
     }
+    #[cfg(test)]
     pub fn outbound(&mut self,p:&mut [u8],public:Ipv4Addr)->bool{
-        if p.len()<20||p[0]>>4!=4{return false;} let ihl=(p[0]&15) as usize*4;
-        if ihl<20||p.len()<ihl{return false;}
+        self.outbound_at(p,public,Instant::now())==NatOutcome::Translated
+    }
+    pub fn outbound_at(&mut self,p:&mut [u8],public:Ipv4Addr,now:Instant)->NatOutcome{
+        if p.len()<20||p[0]>>4!=4{return NatOutcome::Drop;} let ihl=(p[0]&15) as usize*4;
+        if ihl<20||p.len()<ihl{return NatOutcome::Drop;}
         let proto=p[9];
-        match proto { 1=>if p.len()<ihl+8{return false;}, 6|17=>if p.len()<ihl+4{return false;}, _=>return false } let src=Ipv4Addr::new(p[12],p[13],p[14],p[15]);
-        if self.blocked_ips.contains(&src) || self.paused_ips.contains(&src) { return false; }
+        match proto { 1=>if p.len()<ihl+8{return NatOutcome::Drop;}, 6|17=>if p.len()<ihl+4{return NatOutcome::Drop;}, _=>return NatOutcome::Drop } let src=Ipv4Addr::new(p[12],p[13],p[14],p[15]);
+        if self.blocked_ips.contains(&src) || self.paused_ips.contains(&src) { return NatOutcome::Drop; }
+        if !self.rate_allow(src,false,p.len(),now) { return NatOutcome::RateLimited; }
         let sport=if proto==1{u16::from_be_bytes([p[ihl+4],p[ihl+5]])}else{u16::from_be_bytes([p[ihl],p[ihl+1]])};
         let key=Key{proto,ip:src,port:sport};
         let span=(NAT_PORT_END-NAT_PORT_START+1) as u16;
@@ -393,19 +509,24 @@ impl Nat {
         self.traffic.entry(src).or_default().0 += p.len() as u64;
         p[12..16].copy_from_slice(&public.octets());
         if proto==1{p[ihl+4..ihl+6].copy_from_slice(&mapped.to_be_bytes());}else{p[ihl..ihl+2].copy_from_slice(&mapped.to_be_bytes());}
-        fix_checksums(p); true
+        fix_checksums(p); NatOutcome::Translated
     }
+    #[cfg(test)]
     pub fn inbound(&mut self,p:&mut [u8])->bool{
-        if p.len()<20||p[0]>>4!=4{return false;} let ihl=(p[0]&15) as usize*4;
-        if ihl<20||p.len()<ihl{return false;}
+        self.inbound_at(p,Instant::now())==NatOutcome::Translated
+    }
+    pub fn inbound_at(&mut self,p:&mut [u8],now:Instant)->NatOutcome{
+        if p.len()<20||p[0]>>4!=4{return NatOutcome::Drop;} let ihl=(p[0]&15) as usize*4;
+        if ihl<20||p.len()<ihl{return NatOutcome::Drop;}
         let proto=p[9];
-        match proto { 1=>if p.len()<ihl+8{return false;}, 6|17=>if p.len()<ihl+4{return false;}, _=>return false } let dport=if proto==1{u16::from_be_bytes([p[ihl+4],p[ihl+5]])}else{u16::from_be_bytes([p[ihl+2],p[ihl+3]])};
-        let Some(key)=self.back.get(&(proto,dport)).copied() else{return false};
-        if self.blocked_ips.contains(&key.ip) || self.paused_ips.contains(&key.ip) { return false; }
+        match proto { 1=>if p.len()<ihl+8{return NatOutcome::Drop;}, 6|17=>if p.len()<ihl+4{return NatOutcome::Drop;}, _=>return NatOutcome::Drop } let dport=if proto==1{u16::from_be_bytes([p[ihl+4],p[ihl+5]])}else{u16::from_be_bytes([p[ihl+2],p[ihl+3]])};
+        let Some(key)=self.back.get(&(proto,dport)).copied() else{return NatOutcome::NoMap};
+        if self.blocked_ips.contains(&key.ip) || self.paused_ips.contains(&key.ip) { return NatOutcome::Drop; }
+        if !self.rate_allow(key.ip,true,p.len(),now) { return NatOutcome::RateLimited; }
         self.traffic.entry(key.ip).or_default().1 += p.len() as u64;
         p[16..20].copy_from_slice(&key.ip.octets());
         if proto==1{p[ihl+4..ihl+6].copy_from_slice(&key.port.to_be_bytes());}else{p[ihl+2..ihl+4].copy_from_slice(&key.port.to_be_bytes());}
-        fix_checksums(p); true
+        fix_checksums(p); NatOutcome::Translated
     }
 }
 #[cfg(test)] mod tests{use super::*;
@@ -545,18 +666,54 @@ impl Nat {
  }
  #[test]fn dns_kandidat_upstream_dulu_fallback_publik(){
   let gw=Ipv4Addr::new(192,168,50,1);
-  // DNS voucher 10.10.0.1 pertama, publik fallback, duplikat dan
-  // alamat subnet hotspot dibuang.
+  // Mode bawaan: DNS voucher 10.10.0.1 pertama, publik
+  // fallback, duplikat dan alamat subnet hotspot dibuang.
   assert_eq!(
-   dns_candidates(gw,gw,&[Ipv4Addr::new(10,10,0,1),Ipv4Addr::new(192,168,50,1),
-    Ipv4Addr::new(1,1,1,1)]),
+   dns_candidates(DnsMode::Upstream,gw,gw,&[Ipv4Addr::new(10,10,0,1),
+    Ipv4Addr::new(192,168,50,1),Ipv4Addr::new(1,1,1,1)]),
    vec![Ipv4Addr::new(10,10,0,1),Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]);
   // Tanpa DNS upstream: publik saja.
-  assert_eq!(dns_candidates(gw,gw,&[]),
+  assert_eq!(dns_candidates(DnsMode::Upstream,gw,gw,&[]),
    vec![Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]);
-  // DNS eksplisit Pengaturan dihormati sendirian.
-  assert_eq!(dns_candidates(Ipv4Addr::new(94,140,14,14),gw,&[Ipv4Addr::new(10,10,0,1)]),
+  // Config lama tanpa dns_mode tapi DNS eksplisit: tetap
+  // sendirian (efektif Custom), bukan race upstream.
+  assert_eq!(dns_candidates(DnsMode::Upstream,Ipv4Addr::new(94,140,14,14),gw,
+    &[Ipv4Addr::new(10,10,0,1)]),
    vec![Ipv4Addr::new(94,140,14,14)]);
+ }
+ #[test]fn dns_kandidat_adblock_family_hanya_terfilter(){
+  let gw=Ipv4Addr::new(192,168,50,1);
+  let voucher=[Ipv4Addr::new(10,10,0,1)];
+  // Adblock: hanya pasangan AdGuard. DNS voucher + publik
+  // tak-terfilter tidak boleh ikut race, dan sisa IP
+  // eksplisit lama tidak membypass mode terpilih.
+  for shared in [gw,Ipv4Addr::new(8,8,8,8)] {
+   assert_eq!(dns_candidates(DnsMode::Adblock,shared,gw,&voucher),
+    vec![Ipv4Addr::new(94,140,14,14),Ipv4Addr::new(94,140,15,15)]);
+   // Family: hanya pasangan Cloudflare malware+dewasa
+   // se-policy (1.1.1.3/1.0.0.3), bukan 1.1.1.2.
+   assert_eq!(dns_candidates(DnsMode::Family,shared,gw,&voucher),
+    vec![Ipv4Addr::new(1,1,1,3),Ipv4Addr::new(1,0,0,3)]);
+  }
+ }
+ #[test]fn dns_kandidat_custom_sendirian(){
+  let gw=Ipv4Addr::new(192,168,50,1);
+  let voucher=[Ipv4Addr::new(10,10,0,1)];
+  assert_eq!(dns_candidates(DnsMode::Custom,Ipv4Addr::new(9,9,9,9),gw,&voucher),
+   vec![Ipv4Addr::new(9,9,9,9)]);
+  // Custom = gateway adalah loop; jatuh ke race upstream.
+  assert_eq!(dns_candidates(DnsMode::Custom,gw,gw,&voucher),
+   vec![Ipv4Addr::new(10,10,0,1),Ipv4Addr::new(1,1,1,1),Ipv4Addr::new(8,8,8,8)]);
+ }
+ #[test]fn dhcp_set_dns_mengganti_opsi6_lease_berikutnya(){
+  let mut s=DhcpServer::default();
+  s.set_dns(Ipv4Addr::new(94,140,14,14));
+  let o=s.handle(&dhcp(1)).unwrap();
+  // Opsi 6 (DNS) 4 byte berisi IP kustom persis.
+  assert!(o.windows(6).any(|w|w==[6,4,94,140,14,14]));
+  s.set_dns(Ipv4Addr::new(192,168,50,1));
+  let o=s.handle(&dhcp(1)).unwrap();
+  assert!(o.windows(6).any(|w|w==[6,4,192,168,50,1]));
  }
  #[test]fn dns_respons_harus_id_dan_qr_cocok(){
   let q=[0x12,0x34,0x01,0x00,0,1,0,0,0,0,0,0];
@@ -651,6 +808,113 @@ impl Nat {
   assert!(!n.outbound(&mut p,public)); assert!(!n.inbound(&mut p));
   p.resize(28,0); // ICMP penuh lolos guard
   assert_eq!(classify(&p,public,GATEWAY),NatClass::Snat);
+ }
+
+ fn udp_up(src_last:u8,len:usize)->Vec<u8>{
+  let mut p=vec![0u8;len]; p[0]=0x45;p[9]=17;
+  p[12..16].copy_from_slice(&[192,168,50,src_last]);p[16..20].copy_from_slice(&[8,8,8,8]);
+  p[20..22].copy_from_slice(&1234u16.to_be_bytes());p[22..24].copy_from_slice(&53u16.to_be_bytes());
+  p
+ }
+ fn udp_down(mapped:u16,len:usize)->Vec<u8>{
+  let mut q=vec![0u8;len]; q[0]=0x45;q[9]=17;
+  q[12..16].copy_from_slice(&[8,8,8,8]);q[16..20].copy_from_slice(&[10,0,0,5]);
+  q[20..22].copy_from_slice(&53u16.to_be_bytes());q[22..24].copy_from_slice(&mapped.to_be_bytes());
+  q
+ }
+ #[test]fn bandwidth_off_default_tidak_membatasi(){
+  let mut n=Nat::default(); let t0=Instant::now();
+  for _ in 0..20 {
+   assert_eq!(n.outbound_at(&mut udp_up(101,10000),Ipv4Addr::new(10,0,0,5),t0),
+    NatOutcome::Translated);
+  }
+ }
+ #[test]fn bandwidth_per_klien_burst_lalu_drop_lalu_refill(){
+  // 800 kbps = 100_000 B/s, burst 250 ms = 25_000 byte.
+  let mut n=Nat::default();
+  n.set_bandwidth_limit(BandwidthLimit{per_client_kbps:800,total_kbps:0,auto_fair:false});
+  let t0=Instant::now(); let public=Ipv4Addr::new(10,0,0,5);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  // Sisa token 5_000 < paket 10_000: drop, tidak dihitung traffic.
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::RateLimited);
+  assert_eq!(n.traffic_snapshot(),vec![(Ipv4Addr::new(192,168,50,101),20000,0)]);
+  // Klien lain bucket-nya sendiri, tidak ikut habis.
+  assert_eq!(n.outbound_at(&mut udp_up(102,10000),public,t0),NatOutcome::Translated);
+  // 100 ms kemudian refill 10_000: satu paket lagi lolos.
+  let t1=t0+Duration::from_millis(100);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t1),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t1),NatOutcome::RateLimited);
+ }
+ #[test]fn bandwidth_arah_terpisah_dan_outcome_download(){
+  let mut n=Nat::default();
+  n.set_bandwidth_limit(BandwidthLimit{per_client_kbps:800,total_kbps:0,auto_fair:false});
+  let t0=Instant::now(); let public=Ipv4Addr::new(10,0,0,5);
+  // Habiskan bucket upload (mapping pertama port 30001).
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::RateLimited);
+  // Download bucket sendiri: burst penuh walau upload habis,
+  // lalu RateLimited (bukan NoMap: WinDivert wajib membuang,
+  // bukan reinject tanpa DNAT ke stack host).
+  assert_eq!(n.inbound_at(&mut udp_down(30001,10000),t0),NatOutcome::Translated);
+  assert_eq!(n.inbound_at(&mut udp_down(30001,10000),t0),NatOutcome::Translated);
+  assert_eq!(n.inbound_at(&mut udp_down(30001,10000),t0),NatOutcome::RateLimited);
+  // Port tanpa mapping tetap NoMap (trafik host, reinject).
+  assert_eq!(n.inbound_at(&mut udp_down(31000,100),t0),NatOutcome::NoMap);
+  // Pause download = Drop, bukan NoMap/reinject.
+  n.set_paused_ips(&[Ipv4Addr::new(192,168,50,101)]);
+  assert_eq!(n.inbound_at(&mut udp_down(30001,100),t0),NatOutcome::Drop);
+ }
+ #[test]fn bandwidth_auto_fair_bagi_rata_dan_redistribusi(){
+  // Total 800 kbps = 100_000 B/s dibagi klien aktif.
+  let mut n=Nat::default();
+  n.set_bandwidth_limit(BandwidthLimit{per_client_kbps:0,total_kbps:800,auto_fair:true});
+  let t0=Instant::now(); let public=Ipv4Addr::new(10,0,0,5);
+  // A sendirian: rate penuh, burst 25_000.
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  // B gabung: sekarang 2 aktif, rate tiap klien 50_000 B/s,
+  // burst B 12_500 -> satu paket 10_000 lolos, berikutnya drop.
+  assert_eq!(n.outbound_at(&mut udp_up(102,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(102,10000),public,t0),NatOutcome::RateLimited);
+  // A ikut menyusut: tokennya dijepit kapasitas baru 12_500
+  // (sisa 5_000), paket 10_000 belum lolos.
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::RateLimited);
+  // B diam melewati jendela aktif: jatahnya kembali ke A
+  // (burst penuh 25_000 lagi, dua paket lolos).
+  let t1=t0+BANDWIDTH_ACTIVE_WINDOW+Duration::from_secs(1);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t1),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t1),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t1),NatOutcome::RateLimited);
+ }
+ #[test]fn bandwidth_paket_lebih_besar_dari_burst(){
+  // 64 kbps = 8_000 B/s, burst dijepit minimum 4_096 byte.
+  // Paket 9_000 dari bucket penuh tetap lolos (utang token),
+  // berikutnya menunggu utang terbayar.
+  let mut n=Nat::default();
+  n.set_bandwidth_limit(BandwidthLimit{per_client_kbps:64,total_kbps:0,auto_fair:false});
+  let t0=Instant::now(); let public=Ipv4Addr::new(10,0,0,5);
+  assert_eq!(n.outbound_at(&mut udp_up(101,9000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,9000),public,t0),NatOutcome::RateLimited);
+  let t1=t0+Duration::from_secs(2);
+  assert_eq!(n.outbound_at(&mut udp_up(101,9000),public,t1),NatOutcome::Translated);
+ }
+ #[test]fn bandwidth_limit_invalid_fail_open_dan_reset_bucket(){
+  let mut n=Nat::default(); let t0=Instant::now(); let public=Ipv4Addr::new(10,0,0,5);
+  // Auto-Fair tanpa total (config edit tangan): mati, bukan kunci.
+  n.set_bandwidth_limit(BandwidthLimit{per_client_kbps:0,total_kbps:0,auto_fair:true});
+  assert_eq!(n.bandwidth_limit(),BandwidthLimit::default());
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  // Terapkan ulang limit yang sama membuang bucket lama:
+  // burst mulai penuh lagi.
+  let limit=BandwidthLimit{per_client_kbps:800,total_kbps:0,auto_fair:false};
+  n.set_bandwidth_limit(limit);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::RateLimited);
+  n.set_bandwidth_limit(limit);
+  assert_eq!(n.outbound_at(&mut udp_up(101,10000),public,t0),NatOutcome::Translated);
  }
  #[test]fn nat_port_range_30000_44999(){
   let mut n=Nat::default();

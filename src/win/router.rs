@@ -1,10 +1,10 @@
 //! Runtime Mode Router Windows: IP statis, DHCP/DNS UDP, NAT WinDivert.
 //! Semua bind/open dilakukan synchronous di start(): kegagalan
 //! runtime adalah kegagalan Start, bukan thread mati diam-diam.
-use crate::core::config::RouterNet;
+use crate::core::config::{BandwidthLimit, DnsMode, RouterNet};
 use crate::core::hotspot::WinError;
 use crate::core::router::{
-    addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, GATEWAY,
+    addr_ifidx, addr_layer, addr_outbound, addr_redirect_cross, classify, dhcp_msg_name, dhcp_msg_type, dhcp_send_retryable, dns_candidates, dns_response_matches, nat_filter_forward, nat_filter_network, DhcpServer, Nat, NatClass, NatOutcome, GATEWAY,
     NatCounters,
 };
 use std::ffi::CString;
@@ -58,9 +58,14 @@ pub struct RouterRuntime {
     upstream_idx: u32,
     upstream_ip: Ipv4Addr,
     gateway: Ipv4Addr,
-    /// Kandidat DNS forwarder (upstream Wi-Fi dulu, fallback
-    /// publik); diperbarui watchdog bila DNS upstream berubah.
+    /// Kandidat DNS forwarder menurut mode Pengaturan;
+    /// diperbarui watchdog bila DNS upstream berubah dan live
+    /// bila mode diganti saat Simpan/Tutup Pengaturan.
     dns_candidates: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    /// DNS adapter upstream terakhir diketahui; dibutuhkan
+    /// untuk menghitung ulang kandidat mode Upstream saat
+    /// mode diganti live tanpa menunggu watchdog.
+    dns_upstream: std::sync::Mutex<Vec<Ipv4Addr>>,
     log: Arc<dyn Fn(String) + Send + Sync>,
     pub dhcp_addr: std::net::SocketAddr,
     pub dns_addr: std::net::SocketAddr,
@@ -75,6 +80,7 @@ impl RouterRuntime {
         upstream_idx: u32,
         upstream_ip: Ipv4Addr,
         upstream_dns: Vec<Ipv4Addr>,
+        dns_mode: DnsMode,
         net: RouterNet,
         log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, WinError> {
@@ -205,9 +211,12 @@ impl RouterRuntime {
         };
         let shared_dns: Ipv4Addr = net.dns.parse().unwrap_or(gateway);
         let dns_candidates = Arc::new(std::sync::Mutex::new(
-            dns_candidates(shared_dns, gateway, &upstream_dns)));
-        log(format!("DNS forwarder kandidat upstream: {:?}",
+            dns_candidates(dns_mode, shared_dns, gateway, &upstream_dns)));
+        log(format!("DNS forwarder mode {dns_mode:?} kandidat: {:?}",
             dns_candidates.lock().unwrap_or_else(|e| e.into_inner())));
+        if matches!(dns_mode, DnsMode::Adblock | DnsMode::Family) {
+            log("DNS terfilter aktif tanpa DNS voucher: portal login                  voucher mungkin tidak muncul; login dulu dengan                  mode Upstream bila portal tidak terbuka".into());
+        }
         { let stop = stop.clone(); let dns_net = net.clone();
           let dns_candidates = dns_candidates.clone(); let log = log.clone();
           threads.push(std::thread::spawn(move || {
@@ -361,6 +370,7 @@ impl RouterRuntime {
             upstream_ip,
             gateway,
             dns_candidates,
+            dns_upstream: std::sync::Mutex::new(upstream_dns),
             log,
             dhcp_addr,
             dns_addr,
@@ -478,17 +488,47 @@ impl RouterRuntime {
         Ok(true)
     }
 
-    /// DNS upstream berubah (DHCP renew/reconnect): perbarui
-    /// kandidat forwarder tanpa restart runtime. DNS eksplisit
-    /// Pengaturan tetap dihormati dns_candidates().
-    pub fn set_upstream_dns(&self, shared_dns: Ipv4Addr, upstream_dns: &[Ipv4Addr]) {
-        let next = dns_candidates(shared_dns, self.gateway, upstream_dns);
+    /// Hitung ulang kandidat forwarder + DNS opsi 6 DHCP
+    /// untuk lease berikutnya. Kecuali Custom, klien dibagikan
+    /// gateway (forwarder yang menerapkan mode), bukan sisa IP
+    /// eksplisit yang membypass filter.
+    fn refresh_dns(&self, mode: DnsMode, shared_dns: Ipv4Addr, upstream_dns: &[Ipv4Addr]) {
+        let next = dns_candidates(mode, shared_dns, self.gateway, upstream_dns);
+        let dhcp_dns = if mode.effective(shared_dns, self.gateway) == DnsMode::Custom {
+            shared_dns
+        } else {
+            self.gateway
+        };
+        self.dhcp_server.lock().unwrap_or_else(|e| e.into_inner())
+            .set_dns(dhcp_dns);
         let mut cur = self.dns_candidates.lock()
             .unwrap_or_else(|e| e.into_inner());
         if *cur != next {
-            (self.log)(format!("DNS forwarder kandidat diperbarui: {next:?}"));
+            (self.log)(format!(
+                "DNS forwarder mode {mode:?} kandidat diperbarui: {next:?}                  (DHCP DNS {dhcp_dns})"
+            ));
             *cur = next;
         }
+    }
+
+    /// DNS upstream berubah (DHCP renew/reconnect): perbarui
+    /// kandidat forwarder tanpa restart runtime. Mode
+    /// terfilter/Custom tidak terpengaruh daftar upstream.
+    pub fn set_upstream_dns(&self, mode: DnsMode, shared_dns: Ipv4Addr,
+                            upstream_dns: &[Ipv4Addr]) {
+        *self.dns_upstream.lock().unwrap_or_else(|e| e.into_inner()) =
+            upstream_dns.to_vec();
+        self.refresh_dns(mode, shared_dns, upstream_dns);
+    }
+
+    /// Mode DNS diganti di Pengaturan selagi runtime hidup:
+    /// berlaku untuk query baru seketika (tanpa restart);
+    /// lease lama mempertahankan DNS opsi 6-nya sampai
+    /// renew/reconnect.
+    pub fn set_dns_mode(&self, mode: DnsMode, shared_dns: Ipv4Addr) {
+        let upstream_dns = self.dns_upstream.lock()
+            .unwrap_or_else(|e| e.into_inner()).clone();
+        self.refresh_dns(mode, shared_dns, &upstream_dns);
     }
 
     /// Statistik per klien: (MAC, IP, hostname, upload, download).
@@ -529,6 +569,12 @@ impl RouterRuntime {
         *self.paused_macs.lock().unwrap_or_else(|e| e.into_inner()) =
             macs.iter().copied().collect();
         self.refresh_paused_ips();
+    }
+    /// Terapkan limit bandwidth per klien + Auto-Fair ke NAT
+    /// hidup (tanpa restart). Berlaku SNAT+DNAT per IP lease.
+    pub fn set_bandwidth_limit(&self, limit: BandwidthLimit) {
+        self.nat.lock().unwrap_or_else(|e| e.into_inner())
+            .set_bandwidth_limit(limit);
     }
     fn refresh_paused_ips(&self) {
         let macs = self.paused_macs.lock()
@@ -715,23 +761,46 @@ fn nat_loop(
             }
             match class {
                 NatClass::Snat => {
-                    if nat.lock().unwrap_or_else(|e| e.into_inner()).outbound(p, public) {
-                        counters.lock().unwrap_or_else(|e| e.into_inner()).snat += 1;
-                        // SNAT via handle NETWORK outbound upstream.
-                        addr_redirect_cross(&mut addr, 0, upstream_idx);
-                        cross = true;
-                    } else { counters.lock().unwrap_or_else(|e| e.into_inner()).drop += 1; drop_pkt = true; }
+                    match nat.lock().unwrap_or_else(|e| e.into_inner())
+                        .outbound_at(p, public, std::time::Instant::now()) {
+                        NatOutcome::Translated => {
+                            counters.lock().unwrap_or_else(|e| e.into_inner()).snat += 1;
+                            // SNAT via handle NETWORK outbound upstream.
+                            addr_redirect_cross(&mut addr, 0, upstream_idx);
+                            cross = true;
+                        }
+                        NatOutcome::RateLimited => {
+                            counters.lock().unwrap_or_else(|e| e.into_inner()).rate_limited += 1;
+                            drop_pkt = true;
+                        }
+                        _ => { counters.lock().unwrap_or_else(|e| e.into_inner()).drop += 1; drop_pkt = true; }
+                    }
                 }
                 NatClass::DnatCandidate => {
-                    if nat.lock().unwrap_or_else(|e| e.into_inner()).inbound(p) {
-                        counters.lock().unwrap_or_else(|e| e.into_inner()).dnat += 1;
-                        // DNAT via handle FORWARD IfIdx hotspot.
-                        addr_redirect_cross(&mut addr, 1, hotspot_idx);
-                        cross = true;
-                    } else {
-                        // Bukan balasan mapping kita (trafik host
-                        // sendiri): reinject persis seperti datang.
-                        counters.lock().unwrap_or_else(|e| e.into_inner()).no_map += 1;
+                    match nat.lock().unwrap_or_else(|e| e.into_inner())
+                        .inbound_at(p, std::time::Instant::now()) {
+                        NatOutcome::Translated => {
+                            counters.lock().unwrap_or_else(|e| e.into_inner()).dnat += 1;
+                            // DNAT via handle FORWARD IfIdx hotspot.
+                            addr_redirect_cross(&mut addr, 1, hotspot_idx);
+                            cross = true;
+                        }
+                        // Download ter-limit/ter-pause/ter-blacklist
+                        // WAJIB dibuang: reinject tanpa DNAT
+                        // mendaratkannya di stack host sendiri.
+                        NatOutcome::RateLimited => {
+                            counters.lock().unwrap_or_else(|e| e.into_inner()).rate_limited += 1;
+                            drop_pkt = true;
+                        }
+                        NatOutcome::Drop => {
+                            counters.lock().unwrap_or_else(|e| e.into_inner()).drop += 1;
+                            drop_pkt = true;
+                        }
+                        NatOutcome::NoMap => {
+                            // Bukan balasan mapping kita (trafik host
+                            // sendiri): reinject persis seperti datang.
+                            counters.lock().unwrap_or_else(|e| e.into_inner()).no_map += 1;
+                        }
                     }
                 }
                 NatClass::NoMap => { counters.lock().unwrap_or_else(|e| e.into_inner()).no_map += 1; }

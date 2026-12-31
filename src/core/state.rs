@@ -31,6 +31,38 @@ pub fn app_data_dir(appdata: Option<&str>, home: Option<&str>) -> PathBuf {
     PathBuf::from("HotspotRepeater")
 }
 
+/// Folder data bersama di bawah `%ProgramData%` (fitur 6).
+/// Service LocalSystem tidak bisa membaca `%APPDATA%` user,
+/// jadi sesudah `service install` config/state/log/riwayat
+/// tinggal di sini; GUI/CLI Administrator membaca folder yang
+/// sama. Fallback `C:\ProgramData` bila env hilang (service
+/// selalu punya env ini, ini hanya jaring pengaman).
+pub fn program_data_dir(programdata: Option<&str>) -> PathBuf {
+    match programdata.filter(|s| !s.is_empty()) {
+        Some(programdata) => PathBuf::from(programdata).join("HotspotRepeater"),
+        None => PathBuf::from(r"C:\ProgramData").join("HotspotRepeater"),
+    }
+}
+
+/// Folder data efektif untuk GUI/CLI: ProgramData bila config
+/// hasil migrasi sudah ada di sana (service terpasang), selain
+/// itu AppData legacy persis seperti sebelum fitur 6. Penanda
+/// keberadaan config membuat semua proses sepakat tanpa perlu
+/// query SCM di jalur path ini; proses service sendiri selalu
+/// ProgramData lewat `AppPaths::for_service`.
+pub fn resolve_data_dir(
+    programdata: Option<&str>,
+    appdata: Option<&str>,
+    home: Option<&str>,
+    programdata_config_exists: bool,
+) -> PathBuf {
+    if programdata_config_exists {
+        program_data_dir(programdata)
+    } else {
+        app_data_dir(appdata, home)
+    }
+}
+
 /// Path file-file aplikasi: config, state persisten, dan log, semua
 /// di folder app-data yang sama.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +71,8 @@ pub struct AppPaths {
     pub config: PathBuf,
     pub state: PathBuf,
     pub log: PathBuf,
+    /// Database SQLite riwayat pemakaian harian per perangkat.
+    pub usage: PathBuf,
 }
 
 impl AppPaths {
@@ -47,12 +81,41 @@ impl AppPaths {
             config: dir.join("config.json"),
             state: dir.join("state.json"),
             log: dir.join("hotspot.log"),
+            usage: dir.join("usage.db"),
             dir,
         }
     }
 
-    /// Dari env proses saat ini (`APPDATA` di Windows).
+    /// Dari env proses saat ini. GUI/CLI: ProgramData bila
+    /// config migrasi service sudah ada di sana, selain itu
+    /// AppData legacy (lihat `resolve_data_dir`).
     pub fn from_env() -> Self {
+        let programdata = std::env::var("ProgramData").ok();
+        let appdata = std::env::var("APPDATA").ok();
+        let home = std::env::var("HOME").ok();
+        let migrated = Self::in_dir(program_data_dir(programdata.as_deref()))
+            .config
+            .exists();
+        Self::in_dir(resolve_data_dir(
+            programdata.as_deref(),
+            appdata.as_deref(),
+            home.as_deref(),
+            migrated,
+        ))
+    }
+
+    /// Path proses service: selalu ProgramData, tanpa syarat
+    /// config sudah ada (service pertama start sesudah install
+    /// yang memigrasi, atau config default dibuat di sana).
+    pub fn for_service() -> Self {
+        let programdata = std::env::var("ProgramData").ok();
+        Self::in_dir(program_data_dir(programdata.as_deref()))
+    }
+
+    /// Path AppData user proses ini (sumber migrasi saat
+    /// `service install` dijalankan Administrator dari sesi
+    /// user yang config-nya mau dipindah).
+    pub fn legacy_user() -> Self {
         let appdata = std::env::var("APPDATA").ok();
         let home = std::env::var("HOME").ok();
         Self::in_dir(app_data_dir(appdata.as_deref(), home.as_deref()))
@@ -430,7 +493,7 @@ pub fn acquire_decision(acquired: bool, handoff: bool, attempt: u32, max_attempt
 
 /// Batas ukuran log sebelum dirotasi ke `hotspot.log.old` (satu
 /// generasi). Aplikasi autostart jalan berbulan-bulan; log tidak
-/// boleh tumbuh tanpa batas di disk laptop uji.
+/// boleh tumbuh tanpa batas di disk laptop lama.
 pub const LOG_MAX_BYTES: u64 = 1_000_000;
 
 /// Penulis log file append-only dengan timestamp + PID per baris.
@@ -663,6 +726,36 @@ mod tests {
             PathBuf::from("/home/x/.local/share/HotspotRepeater")
         );
         assert_eq!(app_data_dir(Some(""), None), PathBuf::from("HotspotRepeater"));
+    }
+
+    #[test]
+    fn resolve_data_dir_prefers_programdata_after_migration() {
+        // Belum migrasi: AppData legacy, perilaku lama utuh.
+        assert_eq!(
+            resolve_data_dir(
+                Some(r"C:\ProgramData"),
+                Some(r"C:\Users\Syahril\AppData\Roaming"),
+                None,
+                false,
+            ),
+            PathBuf::from(r"C:\Users\Syahril\AppData\Roaming")
+                .join("HotspotRepeater")
+        );
+        // Sesudah service install memigrasi config: semua proses
+        // (GUI/CLI/service) sepakat di ProgramData.
+        assert_eq!(
+            resolve_data_dir(
+                Some(r"C:\ProgramData"),
+                Some(r"C:\Users\Syahril\AppData\Roaming"),
+                None,
+                true,
+            ),
+            PathBuf::from(r"C:\ProgramData").join("HotspotRepeater")
+        );
+        assert_eq!(
+            program_data_dir(None),
+            PathBuf::from(r"C:\ProgramData").join("HotspotRepeater")
+        );
     }
 
     #[test]

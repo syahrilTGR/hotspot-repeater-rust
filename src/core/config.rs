@@ -1,5 +1,6 @@
 //! Konfigurasi aplikasi sebagai JSON di disk.
 
+use crate::core::schedule::NightSchedule;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -11,6 +12,57 @@ pub enum Mode { #[default] Router, Ics }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Language { Id, #[default] En }
+
+/// Mode DNS forwarder Mode Router (Pengaturan).
+///
+/// - `Upstream` (bawaan, perilaku lama): race DNS adapter
+///   upstream voucher dulu + fallback publik 1.1.1.1/8.8.8.8.
+///   Aman untuk captive portal voucher.
+/// - `Adblock`: HANYA AdGuard DNS 94.140.14.14/94.140.15.15.
+/// - `Family`: HANYA Cloudflare for Families malware+dewasa
+///   1.1.1.3/1.0.0.3 (pasangan se-policy; 1.1.1.2 hanya
+///   malware, race melawannya membypass filter dewasa).
+/// - `Custom`: IP eksplisit `net.dns` sendirian (perilaku lama
+///   bila `net.dns` bukan gateway).
+///
+/// Mode terfilter sengaja TIDAK di-race dengan DNS upstream/
+/// publik: satu jawaban tak-terfilter yang menang race membuat
+/// filter tidak berlaku. Konsekuensinya portal login voucher
+/// yang hanya menjawab lewat DNS-nya sendiri bisa tidak
+/// muncul; login dulu dengan `Upstream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    #[default]
+    Upstream,
+    Adblock,
+    Family,
+    Custom,
+}
+
+impl DnsMode {
+    /// Urutan pilihan combobox Pengaturan.
+    pub const ALL: [DnsMode; 4] = [
+        DnsMode::Upstream,
+        DnsMode::Adblock,
+        DnsMode::Family,
+        DnsMode::Custom,
+    ];
+
+    /// Mode efektif terhadap DNS eksplisit lama: config lama
+    /// tanpa `dns_mode` (= Upstream) tapi `net.dns` bukan
+    /// gateway dulu berarti "DNS eksplisit sendirian", jadi
+    /// dibaca sebagai Custom supaya upgrade tidak diam-diam
+    /// mengubah resolver. GUI menampilkan Custom untuk config
+    /// seperti itu dan menulisnya eksplisit saat Simpan.
+    pub fn effective(self, shared_dns: std::net::Ipv4Addr, gateway: std::net::Ipv4Addr) -> DnsMode {
+        if self == DnsMode::Upstream && shared_dns != gateway {
+            DnsMode::Custom
+        } else {
+            self
+        }
+    }
+}
 
 /// Setting jaringan Mode Router, berlaku Start berikutnya.
 /// Subnet selalu /24 dari gateway.
@@ -72,6 +124,69 @@ impl RouterNet {
     }
 }
 
+/// Batas bandwidth yang sah bila diisi (kbps = kilobit/detik).
+/// Di bawah 64 kbps koneksi klien praktis mati (DNS/TCP ACK
+/// ikut antre), di atas 1 Gbps tidak masuk akal untuk repeater
+/// satu radio; keduanya hampir pasti salah ketik satuan.
+pub const BANDWIDTH_MIN_KBPS: u32 = 64;
+pub const BANDWIDTH_MAX_KBPS: u32 = 1_000_000;
+
+/// Limit bandwidth Mode Router (NAT). `0` = mati/tanpa batas.
+/// Limit berlaku per arah: bucket upload (SNAT) dan download
+/// (DNAT) terpisah, masing-masing sebesar rate efektif, supaya
+/// download besar tidak menghabiskan jatah ACK upload.
+/// Auto-Fair membagi `total_kbps` rata ke klien yang aktif
+/// (trafik NAT dalam jendela aktivitas terakhir); bila
+/// `per_client_kbps` juga diisi, rate efektif adalah yang
+/// lebih kecil dari keduanya (cap per klien tetap menang).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BandwidthLimit {
+    pub per_client_kbps: u32,
+    pub total_kbps: u32,
+    pub auto_fair: bool,
+}
+
+impl BandwidthLimit {
+    pub fn is_enabled(&self) -> bool {
+        self.per_client_kbps > 0 || (self.auto_fair && self.total_kbps > 0)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (label, kbps) in [
+            ("bandwidth per klien", self.per_client_kbps),
+            ("bandwidth total", self.total_kbps),
+        ] {
+            if kbps != 0 && !(BANDWIDTH_MIN_KBPS..=BANDWIDTH_MAX_KBPS).contains(&kbps) {
+                return Err(format!(
+                    "{label} harus 0 (mati) atau {BANDWIDTH_MIN_KBPS}..{BANDWIDTH_MAX_KBPS} kbps, bukan {kbps}"
+                ));
+            }
+        }
+        if self.auto_fair && self.total_kbps == 0 {
+            return Err(
+                "Auto-Fair butuh bandwidth total diisi (kbps), tidak bisa membagi 0".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Rate efektif satu klien satu arah (bit/detik), atau
+    /// `None` bila tanpa batas. `active_clients` minimal 1
+    /// (klien yang sedang mengirim paket itu sendiri).
+    pub fn effective_rate_bps(&self, active_clients: usize) -> Option<u64> {
+        let mut cap: Option<u64> = None;
+        if self.per_client_kbps > 0 {
+            cap = Some(self.per_client_kbps as u64 * 1000);
+        }
+        if self.auto_fair && self.total_kbps > 0 {
+            let fair = self.total_kbps as u64 * 1000 / active_clients.max(1) as u64;
+            cap = Some(cap.map_or(fair, |c| c.min(fair)));
+        }
+        cap
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -87,15 +202,35 @@ pub struct Config {
     /// MAC ter-pause: WiFi tetap nyambung + lease DHCP tetap,
     /// trafik NAT didrop sampai di-resume.
     pub paused: Vec<String>,
+    /// Jadwal jam malam per MAC (enabled, start/end HH:MM
+    /// lokal, boleh melewati tengah malam). Config lama tanpa
+    /// field ini = kosong = tidak ada jadwal. Saat jendela
+    /// aktif, MAC ikut ter-pause NAT (OR dengan `paused`),
+    /// lease DHCP tetap utuh.
+    pub night_schedules: Vec<NightSchedule>,
     /// Cegah Windows sleep selama Mode Router aktif.
     pub anti_sleep: bool,
     /// Matikan WLAN power saving (powercfg maksimum) saat Start.
     pub wlan_power_saving_off: bool,
     /// Notifikasi tray saat MAC baru dapat lease.
     pub notify_new_client: bool,
+    /// Notifikasi tray saat upstream dinyatakan putus/pulih
+    /// watchdog (terpisah dari klien baru: user boleh mematikan
+    /// salah satu). Config lama tanpa field ini = true.
+    pub notify_upstream: bool,
     /// Reboot otomatis bila upstream putus melewati ambang
     /// watchdog (cooldown anti-loop tetap berlaku).
     pub auto_reboot: bool,
+    /// Limit bandwidth per klien (kbps, per arah), 0 = mati.
+    pub bandwidth_per_client_kbps: u32,
+    /// Total bandwidth (kbps, per arah) yang dibagi Auto-Fair,
+    /// 0 = tidak diisi.
+    pub bandwidth_total_kbps: u32,
+    /// Bagi bandwidth total rata ke klien aktif secara dinamis.
+    pub bandwidth_auto_fair: bool,
+    /// Mode DNS forwarder; config lama tanpa field ini =
+    /// Upstream (race DNS voucher + publik, perilaku lama).
+    pub dns_mode: DnsMode,
     pub net: RouterNet,
 }
 
@@ -111,10 +246,16 @@ impl Default for Config {
             auto_start_hotspot: true,
             blacklist: Vec::new(),
             paused: Vec::new(),
+            night_schedules: Vec::new(),
             anti_sleep: true,
             wlan_power_saving_off: true,
             notify_new_client: true,
+            notify_upstream: true,
             auto_reboot: true,
+            bandwidth_per_client_kbps: 0,
+            bandwidth_total_kbps: 0,
+            bandwidth_auto_fair: false,
+            dns_mode: DnsMode::Upstream,
             net: RouterNet::default(),
         }
     }
@@ -157,6 +298,41 @@ impl From<serde_json::Error> for ConfigError {
 }
 
 impl Config {
+    pub fn bandwidth_limit(&self) -> BandwidthLimit {
+        BandwidthLimit {
+            per_client_kbps: self.bandwidth_per_client_kbps,
+            total_kbps: self.bandwidth_total_kbps,
+            auto_fair: self.bandwidth_auto_fair,
+        }
+    }
+
+    pub fn validate_bandwidth(&self) -> Result<(), String> {
+        self.bandwidth_limit().validate()
+    }
+
+    /// Mode DNS efektif (lihat `DnsMode::effective`): DNS
+    /// eksplisit lama tanpa `dns_mode` tetap dihormati.
+    pub fn effective_dns_mode(&self) -> DnsMode {
+        let gateway = self
+            .net
+            .gateway_ip()
+            .unwrap_or(std::net::Ipv4Addr::new(192, 168, 50, 1));
+        let shared = self.net.dns.parse().unwrap_or(gateway);
+        self.dns_mode.effective(shared, gateway)
+    }
+
+    /// `RouterNet` untuk runtime: kecuali Custom, DNS yang
+    /// dibagikan DHCP ke klien adalah gateway (forwarder
+    /// lokal yang menerapkan mode terpilih), bukan sisa IP
+    /// eksplisit lama yang membypass forwarder/filter.
+    pub fn router_net_for_runtime(&self) -> RouterNet {
+        let mut net = self.net.clone();
+        if self.effective_dns_mode() != DnsMode::Custom {
+            net.dns = net.gateway.clone();
+        }
+        net
+    }
+
     /// File tidak ada -> konfigurasi default. JSON rusak -> error,
     /// tidak panic dan tidak diam-diam menimpa dengan default.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
@@ -170,6 +346,14 @@ impl Config {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Simpan config: backup berputar dulu (lihat
+    /// [`rotate_config_backup`]), lalu tulis atomik lewat
+    /// file sementara + rename supaya mati listrik di tengah
+    /// tulis tidak meninggalkan config.json setengah jadi.
+    /// Isi yang sama persis dengan file sekarang tidak
+    /// menulis apa pun dan tidak memutar backup — save
+    /// dipanggil tiap checkbox berubah, rotasi tanpa
+    /// perubahan hanya akan menghabiskan riwayat backup.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -177,9 +361,74 @@ impl Config {
             }
         }
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, text)?;
+        if std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
+            return Ok(());
+        }
+        rotate_config_backup(path)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
+}
+
+/// Jumlah backup config yang dipertahankan:
+/// `config.json.bak` (terbaru) sampai `config.json.bak.4`.
+pub const CONFIG_BACKUP_KEEP: usize = 5;
+
+fn config_backup_path(path: &Path, index: usize) -> std::path::PathBuf {
+    if index == 0 {
+        path.with_extension("json.bak")
+    } else {
+        path.with_extension(format!("json.bak.{index}"))
+    }
+}
+
+/// Putar backup config sebelum `path` ditimpa: backup lama
+/// bergeser satu nomor (yang tertua dibuang), isi `path`
+/// sekarang disalin ke `.bak`. File belum ada / kosong =
+/// tidak ada yang perlu dibackup. Isi yang sudah sama dengan
+/// `.bak` tidak memutar lagi, supaya save/launch berulang
+/// tanpa perubahan tidak menghabiskan riwayat.
+///
+/// Error diteruskan ke pemanggil dan config TIDAK ditimpa:
+/// backup yang gagal diam-diam lebih buruk daripada save
+/// yang gagal terlihat, dan folder app-data memang milik
+/// user sendiri.
+pub fn rotate_config_backup(path: &Path) -> Result<(), ConfigError> {
+    let current = match std::fs::read(path) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    let newest = config_backup_path(path, 0);
+    if std::fs::read(&newest).ok().as_deref() == Some(current.as_slice()) {
+        return Ok(());
+    }
+    // Geser dari yang tertua: .bak.3 -> .bak.4, ..., .bak -> .bak.1.
+    for index in (0..CONFIG_BACKUP_KEEP - 1).rev() {
+        let from = config_backup_path(path, index);
+        let to = config_backup_path(path, index + 1);
+        if from.exists() {
+            std::fs::rename(&from, &to)?;
+        }
+    }
+    std::fs::write(&newest, &current)?;
+    Ok(())
+}
+
+/// Backup config saat aplikasi mulai: jaring pengaman bila
+/// config diubah/diutak-atik di luar aplikasi sejak launch
+/// terakhir. Tanpa perubahan sejak backup terakhir ini
+/// no-op (lihat dedupe di [`rotate_config_backup`]).
+pub fn backup_config_on_start(path: &Path) -> Result<(), ConfigError> {
+    rotate_config_backup(path)
 }
 
 #[cfg(test)]
@@ -213,10 +462,21 @@ mod tests {
             auto_start_hotspot: false,
             blacklist: vec!["AA-BB-CC-DD-EE-FF".into()],
             paused: vec!["11-22-33-44-55-66".into()],
+            night_schedules: vec![NightSchedule {
+                mac: "AA-BB-CC-DD-EE-FF".into(),
+                enabled: true,
+                start: "22:00".into(),
+                end: "06:00".into(),
+            }],
             anti_sleep: false,
             wlan_power_saving_off: false,
             notify_new_client: false,
+            notify_upstream: false,
             auto_reboot: false,
+            bandwidth_per_client_kbps: 2000,
+            bandwidth_total_kbps: 10000,
+            bandwidth_auto_fair: true,
+            dns_mode: DnsMode::Family,
             net: RouterNet::default(),
         };
         cfg.save(&path).unwrap();
@@ -278,6 +538,177 @@ mod tests {
         assert!(cfg.auto_reboot);
         let cfg: Config = serde_json::from_str(r#"{"auto_reboot":false}"#).unwrap();
         assert!(!cfg.auto_reboot);
+    }
+
+    #[test]
+    fn notify_upstream_default_on_old_config() {
+        assert!(Config::default().notify_upstream);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.notify_upstream);
+        let cfg: Config = serde_json::from_str(r#"{"notify_upstream":false}"#).unwrap();
+        assert!(!cfg.notify_upstream);
+        // Terpisah dari notifikasi klien baru.
+        assert!(cfg.notify_new_client);
+    }
+
+    #[test]
+    fn bandwidth_default_off_old_config() {
+        // Config lama tanpa field bandwidth: mati, perilaku lama.
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.bandwidth_limit(), BandwidthLimit::default());
+        assert!(!cfg.bandwidth_limit().is_enabled());
+        assert!(cfg.validate_bandwidth().is_ok());
+        assert_eq!(Config::default().bandwidth_limit().effective_rate_bps(3), None);
+    }
+
+    #[test]
+    fn bandwidth_validation_bounds() {
+        let ok = |per, total, fair| BandwidthLimit {
+            per_client_kbps: per, total_kbps: total, auto_fair: fair,
+        }.validate().is_ok();
+        assert!(ok(0, 0, false));
+        assert!(ok(64, 0, false));
+        assert!(ok(1_000_000, 1_000_000, true));
+        assert!(!ok(63, 0, false));
+        assert!(!ok(1_000_001, 0, false));
+        assert!(!ok(0, 10, false));
+        // Auto-Fair tanpa total tidak bisa membagi apa pun.
+        assert!(!ok(0, 0, true));
+        assert!(!ok(2000, 0, true));
+        assert!(ok(0, 10000, true));
+    }
+
+    #[test]
+    fn bandwidth_effective_rate_fair_and_cap() {
+        // Per klien saja: tetap berapa pun klien aktif.
+        let per = BandwidthLimit { per_client_kbps: 2000, total_kbps: 0, auto_fair: false };
+        assert_eq!(per.effective_rate_bps(1), Some(2_000_000));
+        assert_eq!(per.effective_rate_bps(5), Some(2_000_000));
+        // Auto-Fair saja: total dibagi rata klien aktif.
+        let fair = BandwidthLimit { per_client_kbps: 0, total_kbps: 10000, auto_fair: true };
+        assert_eq!(fair.effective_rate_bps(1), Some(10_000_000));
+        assert_eq!(fair.effective_rate_bps(4), Some(2_500_000));
+        assert_eq!(fair.effective_rate_bps(0), Some(10_000_000));
+        // Keduanya: yang lebih kecil menang.
+        let both = BandwidthLimit { per_client_kbps: 2000, total_kbps: 10000, auto_fair: true };
+        assert_eq!(both.effective_rate_bps(1), Some(2_000_000));
+        assert_eq!(both.effective_rate_bps(10), Some(1_000_000));
+        // Total tanpa Auto-Fair bukan limit apa pun.
+        let total_only = BandwidthLimit { per_client_kbps: 0, total_kbps: 10000, auto_fair: false };
+        assert_eq!(total_only.effective_rate_bps(2), None);
+        assert!(!total_only.is_enabled());
+    }
+
+    #[test]
+    fn night_schedules_default_empty_old_config() {
+        // Config lama tanpa field jadwal: kosong, perilaku lama.
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.night_schedules.is_empty());
+        assert!(Config::default().night_schedules.is_empty());
+        // Entri parsial mengisi default enabled + 22:00-06:00.
+        let cfg: Config = serde_json::from_str(
+            r#"{"night_schedules":[{"mac":"AA-BB-CC-DD-EE-01"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.night_schedules.len(), 1);
+        assert!(cfg.night_schedules[0].enabled);
+        assert_eq!(cfg.night_schedules[0].start, "22:00");
+        assert_eq!(cfg.night_schedules[0].end, "06:00");
+    }
+
+    #[test]
+    fn dns_mode_default_upstream_old_config() {
+        // Config lama tanpa dns_mode: Upstream, perilaku lama.
+        assert_eq!(Config::default().dns_mode, DnsMode::Upstream);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.dns_mode, DnsMode::Upstream);
+        assert_eq!(cfg.effective_dns_mode(), DnsMode::Upstream);
+        for (json, mode) in [
+            (r#"{"dns_mode":"upstream"}"#, DnsMode::Upstream),
+            (r#"{"dns_mode":"adblock"}"#, DnsMode::Adblock),
+            (r#"{"dns_mode":"family"}"#, DnsMode::Family),
+            (r#"{"dns_mode":"custom"}"#, DnsMode::Custom),
+        ] {
+            let cfg: Config = serde_json::from_str(json).unwrap();
+            assert_eq!(cfg.dns_mode, mode, "{json}");
+        }
+    }
+
+    #[test]
+    fn dns_mode_legacy_explicit_dns_stays_custom() {
+        // Config lama: net.dns eksplisit tanpa dns_mode dulu
+        // dihormati sendirian; upgrade tidak boleh mengubahnya
+        // jadi race upstream diam-diam.
+        let cfg: Config =
+            serde_json::from_str(r#"{"net":{"dns":"94.140.14.14"}}"#).unwrap();
+        assert_eq!(cfg.dns_mode, DnsMode::Upstream);
+        assert_eq!(cfg.effective_dns_mode(), DnsMode::Custom);
+        assert_eq!(cfg.router_net_for_runtime().dns, "94.140.14.14");
+        // Mode terfilter menang atas sisa IP eksplisit: DHCP
+        // membagikan gateway (forwarder), bukan IP lama.
+        let cfg: Config = serde_json::from_str(
+            r#"{"dns_mode":"adblock","net":{"dns":"8.8.8.8"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.effective_dns_mode(), DnsMode::Adblock);
+        assert_eq!(cfg.router_net_for_runtime().dns, cfg.net.gateway);
+    }
+
+    #[test]
+    fn save_rotates_config_backups_and_keeps_five() {
+        let path = temp_path("backup-rotation");
+        let read = |p: &PathBuf| std::fs::read_to_string(p).unwrap();
+        // Save pertama: belum ada file lama, belum ada backup.
+        let mut cfg = Config::default();
+        cfg.ssid = "Versi0".into();
+        cfg.save(&path).unwrap();
+        assert!(!config_backup_path(&path, 0).exists());
+        // Tiap save berubah memutar: .bak = versi sebelumnya.
+        for i in 1..=7 {
+            cfg.ssid = format!("Versi{i}");
+            cfg.save(&path).unwrap();
+        }
+        assert!(read(&path).contains("Versi7"));
+        assert!(read(&config_backup_path(&path, 0)).contains("Versi6"));
+        assert!(read(&config_backup_path(&path, 1)).contains("Versi5"));
+        assert!(read(&config_backup_path(&path, 4)).contains("Versi2"));
+        // Hanya 5 backup: .bak.5 tidak pernah ada, Versi0/1
+        // sudah terbuang dari rotasi.
+        assert!(!config_backup_path(&path, 5).exists());
+        // Backup adalah config valid yang bisa di-load lagi.
+        assert_eq!(
+            Config::load(&config_backup_path(&path, 0)).unwrap().ssid,
+            "Versi6"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn save_unchanged_and_start_backup_do_not_churn() {
+        let path = temp_path("backup-no-churn");
+        let mut cfg = Config::default();
+        cfg.ssid = "Tetap".into();
+        cfg.save(&path).unwrap();
+        // Launch pertama sesudah config ada: backup dibuat.
+        backup_config_on_start(&path).unwrap();
+        let bak = config_backup_path(&path, 0);
+        assert!(std::fs::read_to_string(&bak).unwrap().contains("Tetap"));
+        // Launch + save berulang tanpa perubahan: tidak ada
+        // rotasi, .bak.1 tidak muncul.
+        backup_config_on_start(&path).unwrap();
+        cfg.save(&path).unwrap();
+        assert!(!config_backup_path(&path, 1).exists());
+        // Config diubah di luar aplikasi: launch berikutnya
+        // membackup isi baru itu, backup lama bergeser.
+        std::fs::write(&path, r#"{"ssid":"DiubahManual"}"#).unwrap();
+        backup_config_on_start(&path).unwrap();
+        assert!(std::fs::read_to_string(&bak)
+            .unwrap()
+            .contains("DiubahManual"));
+        assert!(std::fs::read_to_string(config_backup_path(&path, 1))
+            .unwrap()
+            .contains("Tetap"));
+        cleanup(&path);
     }
 
     #[test]

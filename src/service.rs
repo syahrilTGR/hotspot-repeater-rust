@@ -8,14 +8,24 @@
 //! diinisialisasi di thread pemanggil.
 
 use crate::core::clients::{format_mac, new_client_macs, parse_mac, Client};
-use crate::core::config::{Config, Mode};
+use crate::core::config::{
+    backup_config_on_start, BandwidthLimit, Config, DnsMode, Mode,
+};
+use crate::core::usage::{
+    LocalDate, UsageStore, UsageTracker, FLUSH_INTERVAL_SECS, RETENTION_DAYS,
+};
+use crate::core::schedule::{
+    active_schedule_macs, effective_paused_macs, sanitized_schedules,
+    schedule_transitions, NightSchedule,
+};
 use crate::core::watchdog::{
     dns_probe_query, dns_probe_response_ok, format_reboot_marker, parse_reboot_marker,
-    parse_wlan_profile, reboot_allowed, Watchdog, WatchdogAction, REBOOT_AFTER_DOWN_CHECKS,
-    REBOOT_COOLDOWN_SECS,
+    parse_wlan_profile, reboot_allowed, UpstreamNotification, UpstreamNotifyTracker, Watchdog,
+    WatchdogAction, REBOOT_AFTER_DOWN_CHECKS, REBOOT_COOLDOWN_SECS,
 };
 use crate::core::hotspot::{start_hotspot, start_hotspot_router, stop_hotspot, IcsSharing, WinError, WlanHostedNetwork};
 use crate::core::control::{classify_health, Health};
+use crate::core::service_mode::RuntimeOwner;
 use crate::core::state::{
     block_sync_action, corrupt_quarantine_path, decide_retry, hotspot_subnet, merge_old_ics,
     pick_upstream, recovery_needed, reload_action, should_quarantine, stop_is_router,
@@ -25,15 +35,26 @@ use crate::core::state::{
 use crate::win::{
     adapter_dns_servers, adapter_gateway, adapter_ipv4_address, adapter_ipv4_subnet, arp_clients, autostart_installed,
     hosted_adapter_index,
-    install_autostart, is_admin, list_adapters, local_timestamp, remove_autostart,
-    disable_wlan_power_saving, run_quiet, AdapterInfo, AntiSleepGuard, RouterRuntime,
+    install_autostart, is_admin, list_adapters, local_minutes_of_day, local_timestamp,
+    remove_autostart,
+    disable_wlan_power_saving, local_date, run_quiet, AdapterInfo, AntiSleepGuard,
+    RouterRuntime,
     SharingKind, WinIcs, WinWlan,
 };
 use std::time::Duration;
 
 /// Snapshot keadaan untuk ditampilkan GUI (atau dicetak CLI).
-#[derive(Debug, Clone, Default)]
+/// Serialize/Deserialize: service mengirim snapshot ini sebagai
+/// JSON lewat named pipe ke GUI klien (fitur 6); field baru
+/// wajib punya default supaya GUI/service beda versi sesaat
+/// (deploy) tidak saling menolak.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Snapshot {
+    /// Pemilik runtime yang menghasilkan snapshot ini:
+    /// "service" atau "gui" (kosong = snapshot lokal GUI yang
+    /// belum terhubung / versi lama).
+    pub owner: String,
     pub is_admin: bool,
     /// Hotspot dinyalakan aplikasi ini dan belum di-stop.
     pub running: bool,
@@ -63,8 +84,17 @@ pub struct Snapshot {
     pub state_dirty: bool,
     pub info: Option<String>,
     pub last_error: Option<String>,
-    /// Klien MAC baru sejak snapshot sebelumnya (notifikasi tray).
+    /// Klien MAC baru yang mengantre untuk notifikasi tray.
+    /// Hanya snapshot GUI (`snapshot()` / verb pipe `snapshot`)
+    /// yang menguras antrean ini; tick internal service dan
+    /// `status_summary` CLI tidak mencurinya.
     pub new_clients: Vec<String>,
+    /// Balloon tray upstream yang jatuh tempo (putus/pulih/
+    /// eskalasi reboot, sekali per transisi, debounce flap di
+    /// tracker core). Antrean yang sama seperti `new_clients`:
+    /// notifikasi yang terjadi selagi GUI tertutup tetap sampai
+    /// saat GUI dibuka, dibatasi `PENDING_NOTIFICATION_CAP`.
+    pub upstream_notifications: Vec<UpstreamNotification>,
     /// Pemulihan orphan otomatis belum selesai (percobaan
     /// gagal, menunggu retry berkala): GUI mengunci Start/Stop
     /// sampai pemulihan selesai/menyerah.
@@ -74,14 +104,35 @@ pub struct Snapshot {
     pub runtime_alive: bool,
 }
 
+/// Batas antrean notifikasi tray yang menunggu GUI. Service
+/// jalan berbulan-bulan tanpa GUI; antrean tanpa batas adalah
+/// kebocoran memori lambat. Yang tertua dibuang.
+const PENDING_NOTIFICATION_CAP: usize = 32;
+
 pub struct Service {
     paths: AppPaths,
     logger: Logger,
+    /// Peran proses ini: pemilik runtime GUI legacy atau
+    /// Windows Service. Menentukan snapshot.owner dan semantik
+    /// autostart (task saja vs service+task).
+    owner: RuntimeOwner,
     wlan: WinWlan,
     ics: WinIcs,
     router: Option<RouterRuntime>,
     blacklist: Vec<[u8; 6]>,
     paused: Vec<[u8; 6]>,
+    /// Jadwal jam malam tersanitasi dari config/GUI.
+    night_schedules: Vec<NightSchedule>,
+    /// MAC yang jadwalnya sedang di dalam jendela (hasil tick
+    /// terakhir); pembeda transisi untuk log + tanda GUI.
+    schedule_active_macs: std::collections::HashSet<[u8; 6]>,
+    bandwidth: BandwidthLimit,
+    /// Mode DNS forwarder + DNS yang dibagikan ke klien
+    /// (gateway kecuali Custom) dari Start/GUI terakhir;
+    /// watchdog memakai ini, bukan membaca ulang config file
+    /// yang bisa berbeda dari runtime hidup.
+    dns_mode: DnsMode,
+    dns_shared: std::net::Ipv4Addr,
     anti_sleep: Option<AntiSleepGuard>,
     known_client_macs: Option<std::collections::HashSet<[u8; 6]>>,
     mode: Mode,
@@ -98,6 +149,21 @@ pub struct Service {
     upstream_ip: Option<std::net::Ipv4Addr>,
     /// Opsi config reboot otomatis eskalasi watchdog.
     auto_reboot: bool,
+    /// Opsi config notifikasi tray upstream putus/pulih
+    /// (terpisah dari klien baru). Diisi Start dari config +
+    /// toggle GUI; GUI juga memeriksa flag-nya sendiri sebelum
+    /// balloon, jadi adopsi state luar tanpa Start di proses
+    /// ini tetap menghormati config.
+    notify_upstream: bool,
+    /// Penentu balloon upstream sekali-per-transisi +
+    /// debounce flap (murni, teruji di core::watchdog).
+    upstream_notify: UpstreamNotifyTracker,
+    /// Balloon yang menunggu snapshot GUI berikutnya.
+    pending_upstream_notifications: Vec<UpstreamNotification>,
+    /// Nama klien baru yang menunggu snapshot GUI berikutnya.
+    pending_new_clients: Vec<String>,
+    /// Jam monotonik debounce flap notifikasi.
+    notify_clock_start: std::time::Instant,
     hotspot_down: bool,
     sharing_active: Option<bool>,
     autostart_installed: Option<bool>,
@@ -138,6 +204,18 @@ pub struct Service {
     /// Jenis pemulihan yang sedang pending (radio nyangkut vs
     /// radio mati): menentukan Stop dulu atau Start langsung.
     orphan_kind: Option<RecoveryKind>,
+    /// Store SQLite riwayat pemakaian harian. `None` bila
+    /// database gagal dibuka (terlog sekali): hotspot tetap
+    /// jalan, kolom hari ini hanya dari delta pending sesi ini.
+    usage_store: Option<UsageStore>,
+    /// Pengubah counter NAT sesi -> delta harian pending.
+    usage_tracker: UsageTracker,
+    usage_last_flush: std::time::Instant,
+    /// Tanggal lokal terakhir terlihat snapshot: pergantian
+    /// tanggal memicu flush + prune retensi.
+    usage_last_date: Option<LocalDate>,
+    /// Error riwayat sudah terlog (anti spam log tiap snapshot).
+    usage_error_logged: bool,
 }
 
 impl Service {
@@ -152,14 +230,60 @@ impl Service {
         let running = persisted.as_ref().map(|s| s.running).unwrap_or(false);
         let mut ics = WinIcs::with_installed(installed);
         ics.set_logger(logger.clone());
+        // Backup config saat launch + buka riwayat pemakaian:
+        // keduanya jaring pengaman, kegagalannya terlog tapi
+        // tidak pernah memblokir hotspot.
+        if let Err(e) = backup_config_on_start(&paths.config) {
+            let _ = logger.log_at(
+                &local_timestamp(),
+                &format!("PERINGATAN backup config saat start gagal: {e}"),
+            );
+        }
+        let usage_store = match UsageStore::open(&paths.usage) {
+            Ok(mut store) => {
+                match store.prune(local_date(), RETENTION_DAYS) {
+                    Ok(deleted) if deleted > 0 => {
+                        let _ = logger.log_at(
+                            &local_timestamp(),
+                            &format!(
+                                "riwayat pemakaian: {deleted} baris lebih tua dari {RETENTION_DAYS} hari dihapus"
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = logger.log_at(
+                            &local_timestamp(),
+                            &format!("PERINGATAN prune riwayat pemakaian gagal: {e}"),
+                        );
+                    }
+                }
+                Some(store)
+            }
+            Err(e) => {
+                let _ = logger.log_at(
+                    &local_timestamp(),
+                    &format!(
+                        "PERINGATAN riwayat pemakaian tidak tersedia: {e}"
+                    ),
+                );
+                None
+            }
+        };
         let mut service = Self {
             paths,
             logger,
+            owner: RuntimeOwner::Gui,
             wlan: WinWlan::new(),
             ics,
             router: None,
             blacklist: Vec::new(),
             paused: Vec::new(),
+            night_schedules: Vec::new(),
+            schedule_active_macs: std::collections::HashSet::new(),
+            bandwidth: BandwidthLimit::default(),
+            dns_mode: DnsMode::Upstream,
+            dns_shared: crate::core::router::GATEWAY,
             anti_sleep: None,
             known_client_macs: None,
             mode: persisted_mode.unwrap_or(Mode::Router),
@@ -170,6 +294,11 @@ impl Service {
             wlan_profile: None,
             upstream_ip: None,
             auto_reboot: true,
+            notify_upstream: true,
+            upstream_notify: UpstreamNotifyTracker::default(),
+            pending_upstream_notifications: Vec::new(),
+            pending_new_clients: Vec::new(),
+            notify_clock_start: std::time::Instant::now(),
             hotspot_down: false,
             sharing_active: None,
             autostart_installed: None,
@@ -188,8 +317,27 @@ impl Service {
             orphan_last_attempt: None,
             in_orphan_recovery: false,
             orphan_kind: None,
+            usage_store,
+            usage_tracker: UsageTracker::new(),
+            usage_last_flush: std::time::Instant::now(),
+            usage_last_date: None,
+            usage_error_logged: false,
         };
         service.last_disk_state = service.persisted.clone();
+        // Jadwal jam malam dimuat sejak launch (bukan menunggu
+        // Start) supaya tick snapshot + tanda GUI benar walau
+        // hotspot belum jalan; Start memuat ulang dari config
+        // yang dipakai start itu.
+        match Config::load(&service.paths.config) {
+            Ok(cfg) => {
+                if !cfg.night_schedules.is_empty() {
+                    service.set_night_schedules(cfg.night_schedules);
+                }
+            }
+            Err(e) => service.log(&format!(
+                "jadwal jam malam tidak dimuat, config tidak terbaca: {e}"
+            )),
+        }
         if let Some(e) = load_error {
             service.log(&format!("state persisten tidak terbaca: {e}"));
             service.quarantine_corrupt_state();
@@ -220,6 +368,54 @@ impl Service {
 
     fn log(&self, message: &str) {
         let _ = self.logger.log_at(&local_timestamp(), message);
+    }
+
+    /// Tandai proses ini sebagai Windows Service (host
+    /// `win_service`); bawaan GUI legacy.
+    pub fn set_owner(&mut self, owner: RuntimeOwner) {
+        self.owner = owner;
+    }
+
+    pub fn owner(&self) -> RuntimeOwner {
+        self.owner
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    /// Simpan config ke file milik pemilik runtime lalu
+    /// terapkan setting hidupnya. Jalur GUI klien service:
+    /// config GUI tidak boleh split-brain dengan ProgramData
+    /// yang dibaca service saat start berikutnya.
+    pub fn save_and_apply_config(
+        &mut self,
+        cfg: &Config,
+    ) -> Result<(), WinError> {
+        cfg.save(&self.paths.config).map_err(|e| {
+            WinError::new("simpan config", 0, e.to_string())
+        })?;
+        self.apply_config_live(cfg);
+        Ok(())
+    }
+
+    /// Terapkan setting config yang berlaku tanpa restart
+    /// hotspot (pola toggle Pengaturan GUI). SSID/passphrase/
+    /// upstream/mode jaringan tetap butuh Start berikutnya,
+    /// persis seperti Simpan di GUI legacy.
+    pub fn apply_config_live(&mut self, cfg: &Config) {
+        self.set_blacklist(cfg.blacklist.clone());
+        self.set_paused(cfg.paused.clone());
+        self.set_night_schedules(cfg.night_schedules.clone());
+        self.set_bandwidth_limit(cfg.bandwidth_limit());
+        let runtime_net = cfg.router_net_for_runtime();
+        let shared_dns = runtime_net
+            .dns
+            .parse()
+            .unwrap_or(crate::core::router::GATEWAY);
+        self.set_dns_mode(cfg.effective_dns_mode(), shared_dns);
+        self.set_auto_reboot(cfg.auto_reboot);
+        self.set_notify_upstream(cfg.notify_upstream);
     }
 
     fn fail<T>(&mut self, context: &str, err: WinError) -> Result<T, WinError> {
@@ -436,6 +632,12 @@ impl Service {
                 // hotspot_down/upstream_down basi tidak dipertahankan.
                 self.upstream_down = false;
                 self.hotspot_down = false;
+                // Episode proses lain bukan transisi kita:
+                // balloon basi tidak ditampilkan, debounce
+                // flap tetap diingat tracker.
+                self.upstream_notify.clear_episode();
+                self.pending_upstream_notifications.clear();
+                self.pending_new_clients.clear();
                 self.sharing_active = None;
                 self.ics.set_installed(
                     disk_state.as_ref().and_then(|s| s.installed_ics),
@@ -782,7 +984,19 @@ impl Service {
                 });
             let upstream_dns = adapter_dns_servers(upstream.index).unwrap_or_default();
             self.log(&format!("DNS upstream adapter {}: {:?}", upstream.name, upstream_dns));
-            match RouterRuntime::start(&hotspot_name, &upstream.name, hotspot_idx, upstream.index, upstream_ip, upstream_dns, cfg.net.clone(), nat_log) {
+            // Mode efektif: config lama DNS eksplisit tanpa
+            // dns_mode tetap Custom. Net runtime ternormalisasi
+            // supaya DHCP membagikan gateway (forwarder) kecuali
+            // Custom, bukan sisa IP eksplisit pembypass filter.
+            self.dns_mode = cfg.effective_dns_mode();
+            let runtime_net = cfg.router_net_for_runtime();
+            self.dns_shared = runtime_net.dns.parse()
+                .unwrap_or(crate::core::router::GATEWAY);
+            self.log(&format!(
+                "DNS mode {:?} (config {:?}), DNS dibagikan ke klien {}",
+                self.dns_mode, cfg.dns_mode, self.dns_shared
+            ));
+            match RouterRuntime::start(&hotspot_name, &upstream.name, hotspot_idx, upstream.index, upstream_ip, upstream_dns, self.dns_mode, runtime_net, nat_log) {
                 Ok(r) => {
                     self.log(&format!(
                         "router runtime hidup: DHCP {}, DNS {}, NAT WinDivert terbuka, upstream {}",
@@ -793,8 +1007,46 @@ impl Service {
                     r.set_blacklist(&self.blacklist);
                     self.paused = cfg.paused.iter()
                         .filter_map(|m| parse_mac(m)).collect();
-                    r.set_paused(&self.paused);
+                    self.night_schedules =
+                        sanitized_schedules(&cfg.night_schedules);
+                    if self.night_schedules.len() != cfg.night_schedules.len() {
+                        self.log(&format!(
+                            "PERINGATAN {} jadwal jam malam config tidak valid/duplikat dibuang",
+                            cfg.night_schedules.len() - self.night_schedules.len()
+                        ));
+                    }
+                    // Pause efektif (manual OR jadwal aktif)
+                    // diterapkan tick sesudah router terpasang
+                    // di bawah; set awal ini hanya jembatan
+                    // sebelum tick pertama itu.
+                    r.set_paused(&effective_paused_macs(
+                        &self.paused,
+                        &self.night_schedules,
+                        local_minutes_of_day(),
+                    ));
+                    self.bandwidth = cfg.bandwidth_limit();
+                    if let Err(e) = self.bandwidth.validate() {
+                        self.log(&format!(
+                            "PERINGATAN limit bandwidth config tidak valid ({e}); limit dimatikan"
+                        ));
+                    } else if self.bandwidth.is_enabled() {
+                        self.log(&format!(
+                            "limit bandwidth aktif: per klien {} kbps, total {} kbps, auto-fair {} (per arah)",
+                            self.bandwidth.per_client_kbps,
+                            self.bandwidth.total_kbps,
+                            self.bandwidth.auto_fair
+                        ));
+                    }
+                    r.set_bandwidth_limit(self.bandwidth);
+                    // Counter NAT runtime baru mulai dari 0:
+                    // baseline sesi lama dilupakan supaya delta
+                    // riwayat sesi ini dihitung dari nol.
+                    self.usage_tracker.reset_baselines();
                     self.router = Some(r);
+                    // Tick jadwal: log transisi + pause efektif
+                    // ke runtime yang baru hidup (termasuk bila
+                    // Start terjadi di tengah jendela malam).
+                    self.tick_night_schedules();
                     // Anti-sleep selama Router aktif; gagal hanya
                     // terlog, hotspot tidak ikut gagal.
                     self.anti_sleep = if cfg.anti_sleep {
@@ -857,6 +1109,10 @@ impl Service {
         self.hotspot_down = false;
         self.watchdog.reset();
         self.auto_reboot = cfg.auto_reboot;
+        self.notify_upstream = cfg.notify_upstream;
+        self.upstream_notify.reset();
+        self.pending_upstream_notifications.clear();
+        self.pending_new_clients.clear();
         self.upstream_ip = self.router.as_ref().map(|r| r.upstream_ip());
         self.capture_wlan_profile();
         self.sharing_active = Some(true);
@@ -953,8 +1209,20 @@ impl Service {
         self.reload_persisted();
         self.log("stop diminta");
         self.watchdog.reset();
+        self.upstream_notify.reset();
+        self.pending_upstream_notifications.clear();
+        self.pending_new_clients.clear();
         self.upstream_ip = None;
         let has_router_runtime = self.router.is_some();
+        if let Some(r) = &self.router {
+            // Sampel terakhir counter NAT sebelum runtime
+            // mati + flush: delta sejak flush berkala terakhir
+            // tidak hilang karena Stop.
+            let stats = r.client_stats();
+            self.observe_usage(&stats);
+        }
+        self.flush_usage("stop");
+        self.usage_tracker.reset_baselines();
         if let Some(mut r) = self.router.take() { r.stop(); }
         self.anti_sleep = None;
         self.known_client_macs = None;
@@ -981,7 +1249,7 @@ impl Service {
             self.stop_without_known_installed(restore)
         };
         // Verifikasi radio benar-benar mati: Keluar/Stop tidak
-        // boleh mengaku bersih selagi hotspot masih broadcast tanpa
+        // boleh mengaku bersih selagi SSID masih broadcast tanpa
         // runtime. Masih Started -> force_stop sekali lagi,
         // tetap Started -> Stop gagal terlihat, app tidak keluar
         // senyap. Status tidak terbaca tidak menggagalkan Stop
@@ -1146,11 +1414,63 @@ impl Service {
         }
     }
 
-    /// Pasang/hapus autostart Task Scheduler, lalu baca ulang
-    /// keadaan sebenarnya untuk toggle GUI.
+    /// Lepas runtime saja untuk deploy `update`: DHCP/DNS/NAT
+    /// berhenti, radio Hosted Network SENGAJA tetap broadcast
+    /// dan state persisten tetap `running=true`, supaya service
+    /// versi baru memulihkan orphan (Stop+Start bersih) dan
+    /// klien tidak kehilangan SSID selama swap exe. Ini satu-
+    /// satunya jalur keluar yang meninggalkan radio menyala;
+    /// hanya dipanggil host service sesudah pipe
+    /// `prepare-update`, tidak pernah dari Stop/Keluar biasa.
+    pub fn release_runtime_for_update(&mut self) {
+        self.log(
+            "update: runtime dilepas, radio + state running \
+             dipertahankan untuk pemulihan service baru",
+        );
+        if let Some(r) = &self.router {
+            let stats = r.client_stats();
+            self.observe_usage(&stats);
+        }
+        self.flush_usage("update");
+        self.usage_tracker.reset_baselines();
+        if let Some(mut r) = self.router.take() {
+            r.stop();
+        }
+        self.anti_sleep = None;
+        self.known_client_macs = None;
+        self.watchdog.reset();
+        self.upstream_notify.reset();
+        self.pending_upstream_notifications.clear();
+        self.pending_new_clients.clear();
+    }
+
+    /// Autostart master. Tanpa service terpasang: Task
+    /// Scheduler logon seperti sebelum fitur 6. Dengan service:
+    /// service AUTO saat boot (runtime) + task logon (GUI tray
+    /// klien untuk notifikasi); mematikan berarti service
+    /// DEMAND + task dihapus, hotspot tidak nyala sendiri
+    /// sesudah reboot/logon sampai Start manual.
     pub fn set_autostart(&mut self, enabled: bool) -> Result<(), WinError> {
         self.require_admin()?;
-        let result = if enabled {
+        let service_installed = crate::win::scm::query_service()
+            .map(|info| info.is_some())
+            .unwrap_or(false);
+        let result = if service_installed {
+            crate::win::scm::set_service_start_type(enabled).and_then(|()| {
+                if enabled {
+                    match std::env::current_exe() {
+                        Ok(exe) => install_autostart(&exe),
+                        Err(e) => Err(WinError::new(
+                            "autostart",
+                            e.raw_os_error().unwrap_or(0) as u32,
+                            format!("gagal membaca path executable: {e}"),
+                        )),
+                    }
+                } else {
+                    remove_autostart()
+                }
+            })
+        } else if enabled {
             match std::env::current_exe() {
                 Ok(exe) => install_autostart(&exe),
                 Err(e) => Err(WinError::new(
@@ -1167,11 +1487,11 @@ impl Service {
         }
         self.refresh_autostart_state();
         self.last_error = None;
-        self.info = Some(if enabled {
-            "Autostart terpasang (Task Scheduler: HotspotRepeater, logon, hak tertinggi)."
-                .to_string()
-        } else {
-            "Autostart dihapus dari Task Scheduler.".to_string()
+        self.info = Some(match (service_installed, enabled) {
+            (true, true) => "Autostart terpasang (service HotspotRepeater AUTO saat boot + GUI tray saat logon).".to_string(),
+            (true, false) => "Autostart dimatikan (service DEMAND, task GUI dihapus).".to_string(),
+            (false, true) => "Autostart terpasang (Task Scheduler: HotspotRepeater, logon, hak tertinggi).".to_string(),
+            (false, false) => "Autostart dihapus dari Task Scheduler.".to_string(),
         });
         self.log(&format!(
             "autostart {}: terpasang={:?}",
@@ -1182,10 +1502,31 @@ impl Service {
     }
 
     pub fn refresh_autostart_state(&mut self) {
-        match autostart_installed() {
-            Ok(installed) => self.autostart_installed = Some(installed),
+        // Dengan service: terpasang = service AUTO dan task GUI
+        // ada. Salah satu hilang -> checkbox mati, mencentang
+        // lagi memperbaiki keduanya.
+        match crate::win::scm::query_service() {
+            Ok(Some(info)) => {
+                let auto = info.start_type == 2;
+                match autostart_installed() {
+                    Ok(task) => {
+                        self.autostart_installed = Some(auto && task)
+                    }
+                    Err(e) => {
+                        self.log(&format!("cek autostart gagal: {e}"));
+                        self.autostart_installed = None;
+                    }
+                }
+            }
+            Ok(None) => match autostart_installed() {
+                Ok(installed) => self.autostart_installed = Some(installed),
+                Err(e) => {
+                    self.log(&format!("cek autostart gagal: {e}"));
+                    self.autostart_installed = None;
+                }
+            },
             Err(e) => {
-                self.log(&format!("cek autostart gagal: {e}"));
+                self.log(&format!("cek service autostart gagal: {e}"));
                 self.autostart_installed = None;
             }
         }
@@ -1239,6 +1580,12 @@ impl Service {
                     "Upstream putus. Hotspot tetap nyala, menunggu upstream kembali."
                         .to_string(),
                 );
+                let notification = self.upstream_notify.on_declared_down(
+                    self.notify_clock_start.elapsed().as_secs(),
+                    self.notify_upstream,
+                    !probe.associated,
+                );
+                self.queue_upstream_notification(notification);
                 if !probe.associated {
                     self.reconnect_wlan();
                 }
@@ -1259,7 +1606,11 @@ impl Service {
             }
             WatchdogAction::RebootDue => {
                 self.upstream_down = true;
-                self.escalate_reboot(&probe.detail);
+                let scheduled = self.escalate_reboot(&probe.detail);
+                let notification = self
+                    .upstream_notify
+                    .on_reboot_escalation(self.notify_upstream, scheduled);
+                self.queue_upstream_notification(notification);
             }
             WatchdogAction::Recovered => {
                 self.mark_healthy_since_reboot();
@@ -1269,6 +1620,9 @@ impl Service {
                     probe.detail
                 ));
                 self.info = Some("Upstream pulih.".to_string());
+                let notification =
+                    self.upstream_notify.on_recovered(self.notify_upstream);
+                self.queue_upstream_notification(notification);
                 self.capture_wlan_profile();
                 self.sync_nat_upstream_ip(probe.ip);
             }
@@ -1370,6 +1724,30 @@ impl Service {
         self.log(&format!("reboot otomatis watchdog: {enabled}"));
     }
 
+    /// Terapkan opsi notifikasi tray upstream ke service
+    /// hidup (toggle Pengaturan, tanpa restart hotspot).
+    pub fn set_notify_upstream(&mut self, enabled: bool) {
+        self.notify_upstream = enabled;
+        self.log(&format!("notifikasi tray upstream: {enabled}"));
+    }
+
+    fn queue_upstream_notification(
+        &mut self,
+        notification: Option<UpstreamNotification>,
+    ) {
+        if let Some(notification) = notification {
+            self.log(&format!("notifikasi tray upstream: {notification:?}"));
+            self.pending_upstream_notifications.push(notification);
+            // GUI bisa tertutup lama di mode service: antrean
+            // dibatasi, yang tertua dibuang.
+            while self.pending_upstream_notifications.len()
+                > PENDING_NOTIFICATION_CAP
+            {
+                self.pending_upstream_notifications.remove(0);
+            }
+        }
+    }
+
     fn reboot_marker_path(&self) -> std::path::PathBuf {
         self.paths.dir.join("watchdog-reboot.txt")
     }
@@ -1391,8 +1769,10 @@ impl Service {
     /// anti-loop lolos. Marker ditulis SEBELUM shutdown supaya
     /// cooldown bertahan lintas boot; autostart + auto-start
     /// memulihkan hotspot sesudah boot. Grace 30 detik bisa
-    /// dibatalkan `shutdown /a`.
-    fn escalate_reboot(&mut self, detail: &str) {
+    /// dibatalkan `shutdown /a`. Mengembalikan true hanya bila
+    /// `shutdown /r` benar-benar terjadwal (untuk balloon
+    /// eskalasi yang membedakan terjadwal vs ditahan/gagal).
+    fn escalate_reboot(&mut self, detail: &str) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1411,7 +1791,7 @@ impl Service {
                 "Upstream putus lama; reboot otomatis ditahan config/cooldown."
                     .to_string(),
             );
-            return;
+            return false;
         }
         let reason = format!(
             "upstream putus {} cek beruntun sesudah dinyatakan putus: {}",
@@ -1429,7 +1809,11 @@ impl Service {
             self.log(&format!(
                 "WATCHDOG reboot dibatalkan: marker anti-loop gagal ditulis: {e}"
             ));
-            return;
+            self.info = Some(
+                "Reboot otomatis dibatalkan: marker anti-loop gagal ditulis."
+                    .to_string(),
+            );
+            return false;
         }
         match run_quiet(
             "shutdown",
@@ -1443,13 +1827,26 @@ impl Service {
         ) {
             Ok(out) if out.status.success() => {
                 self.log("WATCHDOG shutdown /r /t 30 terjadwal");
+                true
             }
-            Ok(out) => self.log(&format!(
-                "WATCHDOG shutdown GAGAL: {} {}",
-                String::from_utf8_lossy(&out.stdout).trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
-            Err(e) => self.log(&format!("WATCHDOG shutdown GAGAL dijalankan: {e}")),
+            Ok(out) => {
+                self.log(&format!(
+                    "WATCHDOG shutdown GAGAL: {} {}",
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+                self.info = Some(
+                    "Reboot otomatis gagal dijadwalkan; lihat log.".to_string(),
+                );
+                false
+            }
+            Err(e) => {
+                self.log(&format!("WATCHDOG shutdown GAGAL dijalankan: {e}"));
+                self.info = Some(
+                    "Reboot otomatis gagal dijadwalkan; lihat log.".to_string(),
+                );
+                false
+            }
         }
     }
 
@@ -1581,12 +1978,8 @@ impl Service {
             self.router.as_ref(),
             self.persisted.as_ref().and_then(|s| s.upstream_idx),
         ) {
-            let shared = crate::core::config::Config::load(&self.paths.config)
-                .ok()
-                .and_then(|c| c.net.dns.parse().ok())
-                .unwrap_or(crate::core::router::GATEWAY);
             let upstream_dns = adapter_dns_servers(idx).unwrap_or_default();
-            router.set_upstream_dns(shared, &upstream_dns);
+            router.set_upstream_dns(self.dns_mode, self.dns_shared, &upstream_dns);
         }
         let Some(ip) = ip else { return };
         if self.upstream_ip == Some(ip) {
@@ -1636,26 +2029,276 @@ impl Service {
         self.log(&format!("blacklist diterapkan: {} MAC", self.blacklist.len()));
     }
 
-    /// Terapkan pause baru ke runtime hidup (tanpa restart).
+    /// Terapkan pause manual baru ke runtime hidup (tanpa
+    /// restart). Yang dikirim ke NAT selalu pause EFEKTIF
+    /// (manual OR jadwal jam malam aktif): resume manual di
+    /// tengah jendela malam tidak boleh membuka blokir jadwal
+    /// walau sesaat sampai tick berikutnya.
     pub fn set_paused(&mut self, macs: Vec<String>) {
         self.paused = macs.iter().filter_map(|m| parse_mac(m)).collect();
-        if let Some(r) = &self.router {
-            r.set_paused(&self.paused);
-        }
+        self.apply_effective_paused();
         self.log(&format!("pause diterapkan: {} MAC", self.paused.len()));
     }
 
-    pub fn snapshot(&mut self) -> Snapshot {
-        self.snapshot_with_recovery_notice(&mut || {})
+    /// Terapkan jadwal jam malam baru ke runtime hidup (tanpa
+    /// restart). Entri tidak valid/duplikat dibuang terlog,
+    /// bukan menggagalkan apa pun.
+    pub fn set_night_schedules(&mut self, schedules: Vec<NightSchedule>) {
+        let sanitized = sanitized_schedules(&schedules);
+        if sanitized.len() != schedules.len() {
+            self.log(&format!(
+                "PERINGATAN {} jadwal jam malam tidak valid/duplikat dibuang",
+                schedules.len() - sanitized.len()
+            ));
+        }
+        self.night_schedules = sanitized;
+        self.log(&format!(
+            "jadwal jam malam diterapkan: {} perangkat",
+            self.night_schedules.len()
+        ));
+        self.tick_night_schedules();
     }
 
-    /// Snapshot dengan pemberitahuan tepat sebelum pemulihan
-    /// orphan mulai memblokir worker (GUI mengunci Start/Stop
-    /// selama pemulihan berjalan).
+    /// Kirim pause efektif (manual OR jadwal aktif menit ini)
+    /// ke NAT runtime. Lease DHCP tidak disentuh: MAC yang
+    /// baru dapat lease sesudah ini ikut ter-pause lewat
+    /// refresh IP di runtime (pola pause manual yang sama).
+    fn apply_effective_paused(&self) {
+        if let Some(r) = &self.router {
+            r.set_paused(&effective_paused_macs(
+                &self.paused,
+                &self.night_schedules,
+                local_minutes_of_day(),
+            ));
+        }
+    }
+
+    /// Tick berkala jadwal jam malam (dipanggil tiap snapshot
+    /// 5 detik dari worker GUI, plus saat Start/edit jadwal):
+    /// hitung MAC yang masuk/keluar jendela lokal, log
+    /// transisinya sekali, lalu terapkan pause efektif.
+    /// Penerapan diulang tiap tick (idempoten) supaya Start
+    /// di tengah jendela dan lease baru selalu tertangkap.
+    fn tick_night_schedules(&mut self) {
+        let current = active_schedule_macs(
+            &self.night_schedules,
+            local_minutes_of_day(),
+        );
+        let (entered, exited) =
+            schedule_transitions(&self.schedule_active_macs, &current);
+        for mac in &entered {
+            let window = self
+                .night_schedules
+                .iter()
+                .find(|s| s.mac_bytes() == Some(*mac))
+                .map(|s| s.window_label())
+                .unwrap_or_default();
+            if self.router.is_some() {
+                self.log(&format!(
+                    "jam malam MULAI {} ({window}): trafik NAT di-pause, lease DHCP tetap",
+                    format_mac(*mac)
+                ));
+            } else {
+                self.log(&format!(
+                    "jam malam MULAI {} ({window}): jadwal aktif, berlaku saat Mode Router jalan",
+                    format_mac(*mac)
+                ));
+            }
+        }
+        for mac in &exited {
+            self.log(&format!(
+                "jam malam SELESAI {}: blokir jadwal dilepas (pause manual tetap bila ada)",
+                format_mac(*mac)
+            ));
+        }
+        self.schedule_active_macs = current;
+        self.apply_effective_paused();
+    }
+
+    /// Terapkan limit bandwidth baru ke runtime hidup (tanpa
+    /// restart); disimpan juga supaya Start berikutnya dari
+    /// config yang sama konsisten. Mode ICS tidak punya NAT
+    /// kita, limit hanya berlaku Mode Router.
+    pub fn set_bandwidth_limit(&mut self, limit: BandwidthLimit) {
+        self.bandwidth = limit;
+        if let Some(r) = &self.router {
+            r.set_bandwidth_limit(limit);
+        }
+        self.log(&format!(
+            "limit bandwidth diterapkan: per klien {} kbps, total {} kbps, auto-fair {}",
+            limit.per_client_kbps, limit.total_kbps, limit.auto_fair
+        ));
+    }
+
+    /// Terapkan mode DNS baru ke forwarder hidup (tanpa
+    /// restart); disimpan juga supaya watchdog/Start
+    /// berikutnya konsisten. Mode ICS tidak punya forwarder
+    /// kita, mode hanya berlaku Mode Router. Query baru
+    /// langsung memakai kandidat baru; lease lama
+    /// mempertahankan DNS opsi 6 sampai renew/reconnect.
+    pub fn set_dns_mode(&mut self, mode: DnsMode, shared_dns: std::net::Ipv4Addr) {
+        self.dns_mode = mode;
+        self.dns_shared = shared_dns;
+        if let Some(r) = &self.router {
+            r.set_dns_mode(mode, shared_dns);
+        }
+        self.log(&format!(
+            "DNS mode diterapkan: {mode:?}, DNS dibagikan ke klien {shared_dns}"
+        ));
+        if matches!(mode, DnsMode::Adblock | DnsMode::Family) {
+            self.log(
+                "DNS terfilter tanpa DNS voucher: portal login voucher                  mungkin tidak muncul; login dulu dengan mode Upstream                  bila portal tidak terbuka",
+            );
+        }
+    }
+
+    /// Amati counter NAT sesi dari `client_stats` runtime
+    /// Router: jadi delta harian pending per MAC, flush
+    /// berkala tiap [`FLUSH_INTERVAL_SECS`], dan saat tanggal
+    /// lokal berganti flush + prune retensi. Dipanggil tiap
+    /// snapshot (5 detik) dan sekali terakhir di Stop.
+    fn observe_usage(
+        &mut self,
+        stats: &[([u8; 6], std::net::Ipv4Addr, Option<String>, u64, u64)],
+    ) {
+        let today = local_date();
+        let date_changed = self.usage_last_date != Some(today);
+        self.usage_tracker.observe(
+            today,
+            stats.iter().map(|(mac, _ip, hostname, up, down)| {
+                (*mac, hostname.as_deref(), *up, *down)
+            }),
+        );
+        if date_changed {
+            if self.usage_last_date.is_some() {
+                self.log(&format!(
+                    "tanggal berganti ke {today}: flush + prune riwayat pemakaian"
+                ));
+                self.flush_usage("ganti tanggal");
+                if let Some(store) = &mut self.usage_store {
+                    if let Err(e) = store.prune(today, RETENTION_DAYS) {
+                        self.log(&format!(
+                            "PERINGATAN prune riwayat pemakaian gagal: {e}"
+                        ));
+                    }
+                }
+            }
+            self.usage_last_date = Some(today);
+        } else if self.usage_tracker.has_pending()
+            && self.usage_last_flush.elapsed()
+                >= Duration::from_secs(FLUSH_INTERVAL_SECS)
+        {
+            self.flush_usage("berkala");
+        }
+    }
+
+    /// Tulis delta pending ke SQLite. Gagal = pending
+    /// dipertahankan untuk flush berikutnya dan error terlog
+    /// sekali (bukan tiap snapshot); hotspot tidak terpengaruh.
+    fn flush_usage(&mut self, reason: &str) {
+        if !self.usage_tracker.has_pending() {
+            self.usage_last_flush = std::time::Instant::now();
+            return;
+        }
+        let deltas = self.usage_tracker.pending_deltas();
+        match &mut self.usage_store {
+            Some(store) => match store.add_deltas(&deltas) {
+                Ok(()) => {
+                    self.usage_tracker.clear_pending();
+                    self.usage_last_flush = std::time::Instant::now();
+                    self.usage_error_logged = false;
+                }
+                Err(e) => {
+                    if !self.usage_error_logged {
+                        self.usage_error_logged = true;
+                        self.log(&format!(
+                            "PERINGATAN flush riwayat pemakaian ({reason}) gagal, dicoba lagi nanti: {e}"
+                        ));
+                    }
+                }
+            },
+            None => {
+                // Database tidak tersedia sejak launch: delta
+                // pending tetap di memori untuk kolom hari ini
+                // sesi ini, tidak dibuang.
+                self.usage_last_flush = std::time::Instant::now();
+            }
+        }
+    }
+
+    /// Isi total hari ini per klien: baris SQLite tanggal
+    /// lokal hari ini + delta pending yang belum ter-flush.
+    fn fill_today_usage(&mut self, clients: &mut [Client]) {
+        let today = local_date();
+        let mut totals: std::collections::HashMap<[u8; 6], (u64, u64)> =
+            std::collections::HashMap::new();
+        if let Some(store) = &self.usage_store {
+            match store.totals_on(today) {
+                Ok(rows) => {
+                    for row in rows {
+                        if let Some(mac) = parse_mac(&row.mac) {
+                            totals.insert(
+                                mac,
+                                (row.upload_bytes, row.download_bytes),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !self.usage_error_logged {
+                        self.usage_error_logged = true;
+                        self.log(&format!(
+                            "PERINGATAN membaca riwayat hari ini gagal: {e}"
+                        ));
+                    }
+                }
+            }
+        }
+        for (mac, (up, down)) in self.usage_tracker.pending_totals_on(today) {
+            let slot = totals.entry(mac).or_default();
+            slot.0 = slot.0.saturating_add(up);
+            slot.1 = slot.1.saturating_add(down);
+        }
+        for client in clients.iter_mut() {
+            if let Some((up, down)) = totals.get(&client.mac) {
+                client.today_upload_bytes = *up;
+                client.today_download_bytes = *down;
+            }
+        }
+    }
+
+    /// Snapshot untuk GUI: menguras antrean notifikasi tray
+    /// (klien baru + upstream) ke snapshot ini.
+    pub fn snapshot(&mut self) -> Snapshot {
+        self.snapshot_inner(&mut || {}, true)
+    }
+
+    /// Tick berkala host service tanpa GUI: denyut jadwal jam
+    /// malam/pemulihan/riwayat yang sama, tapi antrean
+    /// notifikasi TIDAK dikuras — balloon menunggu GUI dibuka.
+    pub fn snapshot_tick(&mut self) -> Snapshot {
+        self.snapshot_inner(&mut || {}, false)
+    }
+
+    /// Snapshot GUI dengan pemberitahuan tepat sebelum
+    /// pemulihan orphan mulai memblokir worker (GUI mengunci
+    /// Start/Stop selama pemulihan berjalan).
     pub fn snapshot_with_recovery_notice(
         &mut self,
         on_recovery_start: &mut dyn FnMut(),
     ) -> Snapshot {
+        self.snapshot_inner(on_recovery_start, true)
+    }
+
+    fn snapshot_inner(
+        &mut self,
+        on_recovery_start: &mut dyn FnMut(),
+        drain_events: bool,
+    ) -> Snapshot {
+        // Tick jadwal jam malam: snapshot berkala worker (5
+        // detik) adalah denyut service; transisi jendela
+        // terlog + pause efektif diterapkan di sini.
+        self.tick_night_schedules();
         // CLI bisa mengubah state.json saat GUI terbuka; snapshot
         // berkala mengadopsi perubahan itu (running/restore/ICS).
         let adopted_changed = self.reload_persisted();
@@ -1734,8 +2377,19 @@ impl Service {
         // Gabung hostname DHCP + byte NAT + blacklist dari runtime
         // Router; klien lease yang belum muncul di ARP tetap
         // ditampilkan, begitu juga MAC ter-blacklist.
-        if let Some(r) = &self.router {
-            for (mac, ip, hostname, up, down) in r.client_stats() {
+        let router_stats = self
+            .router
+            .as_ref()
+            .map(|r| r.client_stats())
+            .unwrap_or_default();
+        // Riwayat harian: counter sesi dari lease+NAT jadi
+        // delta per MAC per tanggal lokal (flush berkala di
+        // dalam observe_usage). Hanya sampel runtime Router:
+        // klien ARP tanpa lease ber-counter 0 dan akan
+        // mereset baseline jadi hitung ganda.
+        self.observe_usage(&router_stats);
+        if self.router.is_some() {
+            for (mac, ip, hostname, up, down) in router_stats {
                 if let Some(c) = clients.iter_mut().find(|c| c.mac == mac || c.ip == ip) {
                     c.hostname = hostname;
                     c.upload_bytes = up;
@@ -1744,7 +2398,9 @@ impl Service {
                     clients.push(Client {
                         ip, mac, hostname,
                         upload_bytes: up, download_bytes: down,
+                        today_upload_bytes: 0, today_download_bytes: 0,
                         blacklisted: false, paused: false,
+                        night_schedule: None, schedule_active: false,
                     });
                 }
             }
@@ -1759,8 +2415,12 @@ impl Service {
                     hostname: None,
                     upload_bytes: 0,
                     download_bytes: 0,
+                    today_upload_bytes: 0,
+                    today_download_bytes: 0,
                     blacklisted: true,
                     paused: false,
+                    night_schedule: None,
+                    schedule_active: false,
                 });
             }
         }
@@ -1769,6 +2429,23 @@ impl Service {
                 c.paused = true;
             }
         }
+        // Tanda jadwal jam malam untuk GUI: jendela yang
+        // terkonfigurasi aktif + sedang di dalam jendela atau
+        // tidak. Perangkat offline tidak dibuatkan baris palsu;
+        // daftar lengkapnya ada di combobox jadwal GUI.
+        for schedule in &self.night_schedules {
+            if !schedule.enabled {
+                continue;
+            }
+            if let Some(mac) = schedule.mac_bytes() {
+                if let Some(c) = clients.iter_mut().find(|c| c.mac == mac) {
+                    c.night_schedule = Some(schedule.window_label());
+                    c.schedule_active =
+                        self.schedule_active_macs.contains(&mac);
+                }
+            }
+        }
+        self.fill_today_usage(&mut clients);
         clients.sort_by_key(|c| c.ip);
         // Deteksi klien baru untuk notifikasi tray: snapshot
         // pertama jadi baseline (klien lama tidak dinotifikasi),
@@ -1793,12 +2470,27 @@ impl Service {
                 }).collect()
             }
         };
+        // Masuk antrean dulu; hanya snapshot GUI yang menguras.
+        // Tick service/status CLI membiarkannya menunggu GUI.
+        self.pending_new_clients.extend(new_clients);
+        while self.pending_new_clients.len() > PENDING_NOTIFICATION_CAP {
+            self.pending_new_clients.remove(0);
+        }
+        let (new_clients, upstream_notifications) = if drain_events {
+            (
+                std::mem::take(&mut self.pending_new_clients),
+                std::mem::take(&mut self.pending_upstream_notifications),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Snapshot {
+            owner: self.owner.as_str().to_string(),
             is_admin: is_admin(),
             running: self.running,
             // Radio Started selalu bisa (dan saat Keluar wajib)
             // dimatikan, walau state persisten sudah absen:
-            // keluar app tidak boleh meninggalkan hotspot broadcast
+            // keluar app tidak boleh meninggalkan SSID broadcast
             // tanpa runtime/internet.
             can_stop: self.running
                 || hotspot_state == Some(2)
@@ -1823,6 +2515,7 @@ impl Service {
             info: self.info.clone(),
             last_error: self.last_error.clone(),
             new_clients,
+            upstream_notifications,
             recovering: self.orphan_recovery_pending,
             runtime_alive: self.router.as_ref().map(|r| r.alive()).unwrap_or(false),
         }
@@ -1833,7 +2526,9 @@ impl Service {
     /// runtime, dan state disebut terpisah supaya setengah jadi
     /// terbaca, bukan disembunyikan di balik "Started".
     pub fn status_summary(&mut self) -> (Health, String) {
-        let snap = self.snapshot();
+        // Tick non-menguras: cek status CLI tidak mencuri
+        // notifikasi tray yang menunggu GUI.
+        let snap = self.snapshot_tick();
         let radio_active = snap.hotspot_state == Some(2);
         let persisted_running = self
             .persisted
@@ -1847,9 +2542,10 @@ impl Service {
             Health::HalfBroken => "SETENGAH JADI (radio/runtime/state tidak sepakat)",
         };
         let mut out = format!(
-            "pid={} versi={}\nkeadaan={health_text}\nradio={} ssid={:?} klien_peer={}\nruntime_router={}\nstate_running={} mode={:?}\nupstream={:?} upstream_down={}\nklien_terdaftar={}",
+            "pid={} versi={} owner={}\nkeadaan={health_text}\nradio={} ssid={:?} klien_peer={}\nruntime_router={}\nstate_running={} mode={:?}\nupstream={:?} upstream_down={}\nklien_terdaftar={}",
             std::process::id(),
             env!("CARGO_PKG_VERSION"),
+            self.owner.as_str(),
             if radio_active { "Started" } else { "tidak Started" },
             snap.active_ssid,
             snap.peers,

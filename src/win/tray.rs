@@ -238,7 +238,7 @@ mod imp {
             );
         }
 
-        /// Balloon notifikasi tray (klien baru). Antrean statis +
+        /// Balloon notifikasi tray (klien baru/upstream). Antrean statis +
         /// PostMessage: aman dipanggil dari thread GUI mana pun.
         pub fn notify(&self, title: &str, body: &str) {
             if let Ok(mut q) = PENDING_NOTIFY.lock() {

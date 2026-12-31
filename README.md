@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.1.2-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.2.0-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -27,8 +27,9 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 
 Some internet access arrives as a single WiFi voucher login on one laptop.
 Hotspot Repeater Rust rebroadcasts that connection as your own SSID so the
-whole household can use it, and it survives reboots: autostart brings the
-hotspot back after login without anyone touching a terminal.
+whole household can use it, and it survives reboots: a Windows service
+owns the runtime and brings the hotspot back at boot, before anyone
+logs in or touches a terminal.
 
 It is a single native Win32 desktop app written in Rust. No Electron, no
 OpenGL — the GUI uses real Windows controls and GDI, so it runs fine on
@@ -46,10 +47,31 @@ old hardware with old GPU drivers.
 - **Per-client controls** — blacklist a MAC (no lease, no NAT) or
   pause/resume its internet while it stays connected to WiFi.
 - **WiFi QR code** — guests join by scanning, no password typing.
-- **Autostart** — Task Scheduler task at logon with highest privileges;
-  optionally start the hotspot automatically right after autostart.
+- **Windows service runtime** — `service install` registers an
+  automatic-start service (LocalSystem) that owns DHCP/DNS/NAT. The GUI
+  is only a control client: closing or crashing it never drops the
+  hotspot, and `update <new-exe>` swaps the exe with a minimal gap
+  while the radio keeps broadcasting.
+- **Bandwidth limit + Auto-Fair** — per-client token bucket (kbps per
+  direction, off by default), or Auto-Fair sharing a total budget
+  evenly across clients active in the last 10 seconds. Applies live.
+- **Night schedule per device** — pause a MAC's internet on a daily
+  window (default 22:00–06:00, wraps midnight) while its WiFi
+  connection and DHCP lease stay intact.
+- **DNS modes** — Upstream (race the voucher DNS against public
+  fallbacks), Adblock (AdGuard DNS), Family (Cloudflare for Families
+  1.1.1.3), or Custom. Filtered modes are never raced against the
+  upstream/voucher DNS, so filtering cannot leak.
+- **Daily usage history (SQLite)** — per-device upload/download per
+  day, 90-day retention, "Today" column in the client table and a
+  7-day history view. Config is backed up in 5 rotating generations.
+- **Upstream notifications** — tray balloon when the upstream drops
+  and when it recovers (once per transition, flap-debounced), plus a
+  separate notice if the watchdog schedules a reboot.
+- **Autostart** — the service starts at boot; a Task Scheduler task at
+  logon (highest privileges) optionally opens the GUI/tray.
 - **Tray app** — closing the window minimizes to tray; the hotspot keeps
-  running. New-client balloon notifications (can be muted).
+  running in the service. New-client balloon notifications (can be muted).
 - **Settings page** — SSID, password, upstream adapter, language
   (English / Bahasa Indonesia, applied without restart), gateway, DHCP
   pool, lease time, and the DNS handed to clients.
@@ -63,8 +85,10 @@ old hardware with old GPU drivers.
 - **Self-recovery** — an orphaned radio (Started with no runtime) or a
   dead runtime thread is recovered automatically with a clean
   Stop+Start; Start/Stop stay locked while recovery runs.
-- **CLI** control via named pipe to the running GUI: `start`, `stop`,
-  `restart`, `status`, `quit`, `clients`, `autostart on|off|status`.
+- **CLI** control via named pipe to the service (or GUI in legacy
+  mode): `start`, `stop`, `restart`, `status`, `quit`, `clients`,
+  `service install|uninstall|start|stop|restart|status`,
+  `update <new-exe>`, `autostart on|off|status`.
 - **Clear errors and logs** — every stage reports what failed with the
   Windows error code; log rotates at 1 MB.
 
@@ -101,11 +125,11 @@ old hardware with old GPU drivers.
 4. Click **Start**. Join the new SSID from a phone; it should receive a
    `192.168.50.x` address with gateway `192.168.50.1` and working
    internet.
-5. For hands-free operation, enable both **"Autostart at logon (Task
-   Scheduler, highest privileges)"** and **"Start hotspot automatically
-   when the app autostarts"**. Both are needed: the first launches the
-   app after login, the second starts the hotspot without a click or
-   UAC prompt.
+5. For hands-free operation, install the service from an elevated
+   prompt: `hotspot-repeater.exe service install`. It migrates the
+   config to `%ProgramData%\HotspotRepeater\`, registers an
+   automatic-start service, and the hotspot then comes up at boot
+   without login. The GUI becomes a pure control client.
 
 ## Usage
 
@@ -120,10 +144,11 @@ old hardware with old GPU drivers.
   **Pause selected client**. Both apply immediately, no restart.
   Blacklist refuses the lease and drops NAT for that MAC; pause keeps
   the WiFi connection and lease but drops its internet traffic.
-- **Tray**: close (X) minimizes to tray and the hotspot keeps running.
-  Right-click the tray icon for Open / Start / Stop / Exit;
-  double-click opens the window. **Exit** stops the hotspot and
-  restores previous sharing settings before closing.
+- **Tray**: close (X) minimizes to tray and the hotspot keeps running
+  in the service. Right-click the tray icon for Open / Start / Stop /
+  Exit; double-click opens the window. **Exit** only closes the GUI
+  when the service owns the runtime (in legacy GUI mode it stops the
+  hotspot and restores previous sharing settings first).
 - If the upstream drops while the hotspot runs, the hotspot stays up
   and sharing is retried periodically; clients recover on their own
   when the upstream returns.
@@ -142,26 +167,30 @@ hotspot-repeater restart
 hotspot-repeater status          exit 0 healthy / 1 cleanly off / 2 half-broken
 hotspot-repeater quit            stop hotspot, exit GUI (for swapping the exe)
 hotspot-repeater clients
+hotspot-repeater service install|uninstall|start|stop|restart|status
+hotspot-repeater update <new-exe> [--windivert-dir <folder>]
 hotspot-repeater autostart on|off|status
 hotspot-repeater --help
 ```
 
-CLI `start`/`stop`/`restart`/`status`/`quit` talk to the running GUI
-over a named pipe (`\\.\pipe\HotspotRepeaterControl`), because the GUI
-process owns the DHCP/DNS/NAT runtime. `start` with no flags uses the
+CLI `start`/`stop`/`restart`/`status`/`quit` talk to the runtime owner
+(the Windows service, or the GUI in legacy mode) over a named pipe
+(`\\.\pipe\HotspotRepeaterControl`). `start` with no flags uses the
 saved config and launches the GUI first if needed; it only reports
 success once the hotspot is proven healthy. Optional
 `--ssid`/`--key`/`--upstream` update the saved config.
 
 ### Configuration, state, and log files
 
-All in `%APPDATA%\HotspotRepeater\` (exact paths are also shown at the
-bottom of the GUI):
+In `%ProgramData%\HotspotRepeater\` after `service install`
+(ACL: SYSTEM + Administrators), otherwise `%APPDATA%\HotspotRepeater\`
+(exact paths are also shown at the bottom of the GUI):
 
 | File | Contents |
 |---|---|
 | `config.json` | SSID, password, upstream, language, mode, network settings, blacklist/pause lists, toggles. **Password is stored in plaintext** — see Security. |
 | `state.json` | Previous ICS sharing indexes to restore on Stop; survives restart/reboot. Do not edit or delete it while the hotspot runs. |
+| `usage.db` | SQLite daily per-device upload/download history (90-day retention). |
 | `hotspot.log` | Timestamped log of every start/stop/autostart/retry stage plus error stage/code. Rotates at 1 MB to `hotspot.log.old`. First file to check when something fails. |
 
 ## How it works
@@ -170,11 +199,15 @@ bottom of the GUI):
 flowchart TB
     Up["Upstream WiFi<br/>(voucher login on this laptop)"]
     subgraph Laptop["Laptop — Hotspot Repeater Rust"]
-        Radio["Hosted Network radio<br/>your SSID, WPA2-PSK AES"]
-        DHCP["DHCP server<br/>UDP 67"]
-        DNS["DNS forwarder<br/>UDP/TCP 53"]
-        NAT["IPv4 NAT via WinDivert<br/>SNAT / DNAT"]
-        WD["Watchdog + self-recovery<br/>probe · reconnect · reboot"]
+        subgraph Svc["Windows service (runtime owner, starts at boot)"]
+            Radio["Hosted Network radio<br/>your SSID, WPA2-PSK AES"]
+            DHCP["DHCP server<br/>UDP 67"]
+            DNS["DNS forwarder<br/>UDP/TCP 53 · Upstream/Adblock/Family/Custom"]
+            NAT["IPv4 NAT via WinDivert<br/>SNAT / DNAT · bandwidth limit + Auto-Fair<br/>night schedule pause"]
+            WD["Watchdog + self-recovery<br/>probe · reconnect · reboot"]
+            DB[("usage.db<br/>SQLite daily history")]
+        end
+        GUI["GUI + tray + CLI<br/>control client only"]
     end
     Phone["Phone"]
     PC["Laptop"]
@@ -187,9 +220,11 @@ flowchart TB
     Radio <--> TV
     Phone -. "lease 192.168.50.x" .-> DHCP
     Phone -. "DNS via gateway" .-> DNS
-    DNS -->|"race: upstream DNS + 1.1.1.1 / 8.8.8.8"| Up
+    DNS -->|"Upstream mode: race upstream DNS + 1.1.1.1 / 8.8.8.8"| Up
     WD -. "monitors" .-> Up
     WD -. "recovers" .-> Radio
+    NAT -. "byte counters" .-> DB
+    GUI -. "named pipe control" .-> Svc
 ```
 
 Clients get `192.168.50.100`–`192.168.50.200` by default, gateway
@@ -230,7 +265,7 @@ Clients get `192.168.50.100`–`192.168.50.200` by default, gateway
   2.4 GHz adapter, so client speed shares airtime with the upstream.
   That is inherent to single-adapter repeating.
 - **IPv4 only.** No IPv6, no UPnP/port forwarding (pointless behind a
-  voucher/ISP NAT anyway), no bandwidth limiting, no captive portal,
+  voucher/ISP NAT anyway), no captive portal,
   no URL logging, no file sharing — by design.
 - **NAT is user-space.** Every client packet passes through the app via
   WinDivert; on very old CPUs this costs some throughput and CPU.
@@ -246,8 +281,9 @@ Clients get `192.168.50.100`–`192.168.50.200` by default, gateway
 
 ## Security
 
-- **The hotspot password is stored in plaintext** in
-  `%APPDATA%\HotspotRepeater\config.json`. This is a deliberate
+- **The hotspot password is stored in plaintext** in `config.json`
+  (`%ProgramData%\HotspotRepeater\` with the service, ACL SYSTEM +
+  Administrators; otherwise `%APPDATA%\HotspotRepeater\`). This is a deliberate
   trade-off for a family laptop that must autostart unattended, but it
   means anyone who can read that file (or your user profile) knows the
   WiFi password. Do not share `config.json`, and do not reuse an
@@ -261,13 +297,15 @@ Clients get `192.168.50.100`–`192.168.50.200` by default, gateway
 
 ## Uninstall
 
-1. Stop the hotspot (Stop button, or Exit from the tray) so previous
-   sharing settings are restored.
+1. Stop the hotspot (Stop button) so previous sharing settings are
+   restored, then `hotspot-repeater.exe service uninstall` from an
+   elevated prompt if the service is installed.
 2. Uncheck autostart in the GUI (as administrator), or run
    `hotspot-repeater.exe autostart off` from an elevated prompt, or
    `schtasks /Delete /TN HotspotRepeater /F`.
 3. Delete the folder with the exe and WinDivert files. Optionally
-   delete `%APPDATA%\HotspotRepeater\` (config/state/log).
+   delete `%ProgramData%\HotspotRepeater\` and
+   `%APPDATA%\HotspotRepeater\` (config/state/log/usage).
 
 ## Build from source
 
@@ -317,12 +355,14 @@ Also confirm the adapter supports Hosted Network at all.
 and NAT are fully under the app's control.
 
 **Does it work after reboot without logging in?**
-Autostart runs at logon, so a user must log in (auto-logon works).
-The hotspot then starts by itself if both autostart options are on.
+Yes with the service installed (`service install`): it starts at boot
+as LocalSystem and brings the hotspot up before logon. Without the
+service, autostart runs at logon, so a user must log in.
 
 **Is my traffic logged?**
 No URL/domain logging. The log file records app stages, DHCP leases,
-and NAT counters for diagnosis, and stays on your machine.
+and NAT counters for diagnosis; `usage.db` keeps per-device daily byte
+totals. Both stay on your machine.
 
 ## Inspiration and affiliation
 

@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.1.2-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.2.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -28,9 +28,9 @@ dan autostart.
 
 Sebagian akses internet datang sebagai satu login voucher WiFi di satu
 laptop. Hotspot Repeater Rust menyiarkan ulang koneksi itu sebagai SSID
-sendiri supaya seisi rumah bisa memakainya, dan tahan reboot: autostart
-menghidupkan hotspot lagi sesudah login tanpa ada yang menyentuh
-terminal.
+sendiri supaya seisi rumah bisa memakainya, dan tahan reboot: service
+Windows pemilik runtime menghidupkan hotspot lagi saat boot, sebelum
+ada yang login atau menyentuh terminal.
 
 Aplikasi desktop native Win32 satu binary, ditulis dalam Rust. Tanpa
 Electron, tanpa OpenGL — GUI memakai kontrol Windows asli dan GDI,
@@ -50,10 +50,32 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   pause/resume internetnya selagi tetap tersambung WiFi.
 - **QR code WiFi** — tamu gabung dengan memindai, tanpa mengetik
   password.
-- **Autostart** — task Task Scheduler saat login dengan hak tertinggi;
-  opsi menyalakan hotspot otomatis sesudah autostart.
+- **Runtime service Windows** — `service install` memasang service
+  start-otomatis (LocalSystem) pemilik DHCP/DNS/NAT. GUI hanya klien
+  kontrol: menutup atau crash-nya tidak memutus hotspot, dan
+  `update <exe-baru>` menukar exe dengan jeda minim selagi radio tetap
+  broadcast.
+- **Limit bandwidth + Auto-Fair** — token bucket per klien (kbps per
+  arah, bawaan mati), atau Auto-Fair membagi anggaran total rata ke
+  klien aktif 10 detik terakhir. Berlaku live.
+- **Jadwal jam malam per perangkat** — pause internet MAC pada jendela
+  harian (default 22:00–06:00, melewati tengah malam) selagi koneksi
+  WiFi dan lease DHCP-nya tetap utuh.
+- **Mode DNS** — Upstream (race DNS voucher melawan fallback publik),
+  Adblock (AdGuard DNS), Family (Cloudflare for Families 1.1.1.3),
+  atau Custom. Mode terfilter tidak pernah di-race melawan DNS
+  upstream/voucher, jadi penyaringan tidak bocor.
+- **Riwayat pemakaian harian (SQLite)** — upload/download per
+  perangkat per hari, retensi 90 hari, kolom "Hari ini" di tabel
+  klien dan tampilan riwayat 7 hari. Config dibackup 5 generasi
+  berputar.
+- **Notifikasi upstream** — balloon tray saat upstream putus dan saat
+  pulih (sekali per transisi, debounce flap), plus pemberitahuan
+  terpisah bila watchdog menjadwalkan reboot.
+- **Autostart** — service mulai saat boot; task Task Scheduler saat
+  login (hak tertinggi) opsional membuka GUI/tray.
 - **Aplikasi tray** — menutup jendela meminimalkan ke tray; hotspot
-  tetap jalan. Notifikasi klien baru (bisa dimatikan).
+  tetap jalan di service. Notifikasi klien baru (bisa dimatikan).
 - **Halaman Pengaturan** — SSID, password, adapter upstream, bahasa
   (English / Bahasa Indonesia, berlaku tanpa restart), gateway, pool
   DHCP, lease, dan DNS yang dibagikan ke klien.
@@ -67,9 +89,10 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
 - **Pemulihan otomatis** — radio yatim (Started tanpa runtime) atau
   thread runtime mati dipulihkan Stop+Start bersih; Start/Stop
   terkunci selama pemulihan berjalan.
-- **CLI** kontrol via named pipe ke GUI yang berjalan: `start`,
-  `stop`, `restart`, `status`, `quit`, `clients`,
-  `autostart on|off|status`.
+- **CLI** kontrol via named pipe ke service (atau GUI mode legacy):
+  `start`, `stop`, `restart`, `status`, `quit`, `clients`,
+  `service install|uninstall|start|stop|restart|status`,
+  `update <exe-baru>`, `autostart on|off|status`.
 - **Error dan log jelas** — tiap tahap melaporkan kegagalan dengan kode
   error Windows; log berotasi 1 MB.
 
@@ -105,11 +128,11 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
    adapter **Upstream** (atau biarkan otomatis Wi-Fi), lalu **Simpan**.
 4. Klik **Start**. Gabung ke SSID baru dari HP; HP harus dapat alamat
    `192.168.50.x` dengan gateway `192.168.50.1` dan internet jalan.
-5. Untuk operasi tanpa sentuh, aktifkan keduanya: **"Autostart saat
-   login (Task Scheduler, hak tertinggi)"** dan **"Nyalakan hotspot
-   otomatis saat aplikasi autostart"**. Keduanya perlu: yang pertama
-   menjalankan aplikasi sesudah login, yang kedua menyalakan hotspot
-   tanpa klik dan tanpa UAC.
+5. Untuk operasi tanpa sentuh, pasang service dari prompt elevated:
+   `hotspot-repeater.exe service install`. Ia memigrasi config ke
+   `%ProgramData%\HotspotRepeater\`, memasang service start-otomatis,
+   dan hotspot menyala saat boot tanpa login. GUI jadi klien kontrol
+   murni.
 
 ## Cara pakai
 
@@ -124,10 +147,11 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   **Pause klien terpilih**. Keduanya berlaku langsung, tanpa restart.
   Blacklist menolak lease dan mendrop NAT MAC itu; pause menjaga
   koneksi WiFi dan lease tapi mendrop trafik internetnya.
-- **Tray**: tutup (X) meminimalkan ke tray dan hotspot tetap jalan.
-  Klik kanan ikon tray untuk Buka / Start / Stop / Keluar; klik ganda
-  membuka jendela. **Keluar** menghentikan hotspot dan memulihkan
-  pengaturan sharing sebelumnya sebelum menutup.
+- **Tray**: tutup (X) meminimalkan ke tray dan hotspot tetap jalan di
+  service. Klik kanan ikon tray untuk Buka / Start / Stop / Keluar;
+  klik ganda membuka jendela. **Keluar** hanya menutup GUI bila service
+  pemilik runtime (mode legacy GUI: menghentikan hotspot dan
+  memulihkan pengaturan sharing sebelumnya dulu).
 - Bila upstream putus saat hotspot jalan, hotspot tetap nyala dan
   sharing dicoba lagi berkala; klien pulih sendiri saat upstream
   kembali.
@@ -146,26 +170,30 @@ hotspot-repeater restart
 hotspot-repeater status          exit 0 sehat / 1 mati bersih / 2 setengah jadi
 hotspot-repeater quit            stop hotspot, keluar GUI (untuk tukar exe)
 hotspot-repeater clients
+hotspot-repeater service install|uninstall|start|stop|restart|status
+hotspot-repeater update <exe-baru> [--windivert-dir <folder>]
 hotspot-repeater autostart on|off|status
 hotspot-repeater --help
 ```
 
-CLI `start`/`stop`/`restart`/`status`/`quit` berbicara ke GUI yang
-berjalan lewat named pipe (`\\.\pipe\HotspotRepeaterControl`), karena
-proses GUI pemilik runtime DHCP/DNS/NAT. `start` tanpa flag memakai
+CLI `start`/`stop`/`restart`/`status`/`quit` berbicara ke pemilik
+runtime (service Windows, atau GUI mode legacy) lewat named pipe
+(`\\.\pipe\HotspotRepeaterControl`). `start` tanpa flag memakai
 config tersimpan dan menjalankan GUI dulu bila perlu; sukses hanya
 dilaporkan sesudah hotspot terbukti sehat. Flag opsional
 `--ssid`/`--key`/`--upstream` memperbarui config tersimpan.
 
 ### File konfigurasi, state, dan log
 
-Semua di `%APPDATA%\HotspotRepeater\` (path persisnya juga tampil di
-bawah jendela GUI):
+Di `%ProgramData%\HotspotRepeater\` sesudah `service install` (ACL:
+SYSTEM + Administrators), selain itu `%APPDATA%\HotspotRepeater\`
+(path persisnya juga tampil di bawah jendela GUI):
 
 | File | Isi |
 |---|---|
 | `config.json` | SSID, password, upstream, bahasa, mode, setting jaringan, daftar blacklist/pause, toggle. **Password tersimpan plaintext** — lihat Keamanan. |
 | `state.json` | Indeks sharing ICS sebelumnya untuk dipulihkan saat Stop; selamat restart/reboot. Jangan edit/hapus manual saat hotspot jalan. |
+| `usage.db` | Riwayat harian upload/download per perangkat (SQLite, retensi 90 hari). |
 | `hotspot.log` | Log bertimestamp tiap tahap start/stop/autostart/retry plus tahap/kode error. Berotasi 1 MB ke `hotspot.log.old`. File pertama yang dicek bila ada yang gagal. |
 
 ## Cara kerja
@@ -174,11 +202,15 @@ bawah jendela GUI):
 flowchart TB
     Up["WiFi upstream<br/>(login voucher di laptop ini)"]
     subgraph Laptop["Laptop — Hotspot Repeater Rust"]
-        Radio["Radio Hosted Network<br/>SSID kamu, WPA2-PSK AES"]
-        DHCP["Server DHCP<br/>UDP 67"]
-        DNS["Forwarder DNS<br/>UDP/TCP 53"]
-        NAT["NAT IPv4 via WinDivert<br/>SNAT / DNAT"]
-        WD["Watchdog + pemulihan<br/>probe · reconnect · reboot"]
+        subgraph Svc["Service Windows (pemilik runtime, mulai saat boot)"]
+            Radio["Radio Hosted Network<br/>SSID kamu, WPA2-PSK AES"]
+            DHCP["Server DHCP<br/>UDP 67"]
+            DNS["Forwarder DNS<br/>UDP/TCP 53 · Upstream/Adblock/Family/Custom"]
+            NAT["NAT IPv4 via WinDivert<br/>SNAT / DNAT · limit bandwidth + Auto-Fair<br/>pause jadwal jam malam"]
+            WD["Watchdog + pemulihan<br/>probe · reconnect · reboot"]
+            DB[("usage.db<br/>riwayat harian SQLite")]
+        end
+        GUI["GUI + tray + CLI<br/>klien kontrol saja"]
     end
     HP["HP"]
     PC["Laptop"]
@@ -191,9 +223,11 @@ flowchart TB
     Radio <--> TV
     HP -. "lease 192.168.50.x" .-> DHCP
     HP -. "DNS via gateway" .-> DNS
-    DNS -->|"race: DNS upstream + 1.1.1.1 / 8.8.8.8"| Up
+    DNS -->|"mode Upstream: race DNS upstream + 1.1.1.1 / 8.8.8.8"| Up
     WD -. "memantau" .-> Up
     WD -. "memulihkan" .-> Radio
+    NAT -. "counter byte" .-> DB
+    GUI -. "kontrol named pipe" .-> Svc
 ```
 
 Klien mendapat `192.168.50.100`–`192.168.50.200` secara default,
@@ -220,8 +254,12 @@ gateway `192.168.50.1` (pool dan gateway bisa diatur).
 - **Mode ICS**: Internet Connection Sharing Windows lewat COM
   (`INetSharingManager`), gateway `192.168.137.1`, dengan rollback dan
   pemulihan konfigurasi sharing sebelumnya saat Stop.
-- **Autostart**: task Task Scheduler (`HotspotRepeater`, ONLOGON, hak
-  tertinggi) menjalankan `"<exe>" --autostart`.
+- **Service + autostart**: `service install` memasang service Windows
+  start-otomatis (LocalSystem) pemilik runtime dan memigrasi
+  config/state/log/usage ke `%ProgramData%\HotspotRepeater\` (ACL
+  SYSTEM + Administrators). GUI/CLI adalah klien named pipe. Tanpa
+  service, task Task Scheduler (`HotspotRepeater`, ONLOGON, hak
+  tertinggi) menjalankan `"<exe>" --autostart` sebagai fallback legacy.
 
 ## Batasan (daftar jujur)
 
@@ -234,7 +272,7 @@ gateway `192.168.50.1` (pool dan gateway bisa diatur).
   adapter 2,4 GHz yang sama, jadi kecepatan klien berbagi airtime
   dengan upstream. Itu bawaan repeater satu adapter.
 - **IPv4 saja.** Tanpa IPv6, tanpa UPnP/port forwarding (percuma di
-  belakang NAT voucher/ISP), tanpa limit bandwidth, tanpa captive
+  belakang NAT voucher/ISP), tanpa captive
   portal, tanpa log URL, tanpa file sharing — memang disengaja.
 - **NAT user-space.** Tiap paket klien melewati aplikasi via
   WinDivert; di CPU sangat tua ini memakan sebagian throughput dan
@@ -250,8 +288,9 @@ gateway `192.168.50.1` (pool dan gateway bisa diatur).
 
 ## Keamanan
 
-- **Password hotspot tersimpan plaintext** di
-  `%APPDATA%\HotspotRepeater\config.json`. Ini trade-off sadar untuk
+- **Password hotspot tersimpan plaintext** di `config.json`
+  (`%ProgramData%\HotspotRepeater\` dengan service, ACL SYSTEM +
+  Administrators; selain itu `%APPDATA%\HotspotRepeater\`). Ini trade-off sadar untuk
   laptop keluarga yang harus autostart tanpa pengawasan, tapi artinya
   siapa pun yang bisa membaca file itu (atau profil usermu) tahu
   password WiFi-nya. Jangan bagikan `config.json`, dan jangan pakai
@@ -267,13 +306,15 @@ gateway `192.168.50.1` (pool dan gateway bisa diatur).
 
 ## Uninstall
 
-1. Stop hotspot (tombol Stop, atau Keluar dari tray) supaya pengaturan
-   sharing sebelumnya terpulihkan.
+1. Stop hotspot (tombol Stop) supaya pengaturan sharing sebelumnya
+   terpulihkan, lalu `hotspot-repeater.exe service uninstall` dari
+   prompt elevated bila service terpasang.
 2. Hilangkan centang autostart di GUI (sebagai administrator), atau
    jalankan `hotspot-repeater.exe autostart off` dari prompt elevated,
    atau `schtasks /Delete /TN HotspotRepeater /F`.
 3. Hapus folder berisi exe dan file WinDivert. Opsional hapus
-   `%APPDATA%\HotspotRepeater\` (config/state/log).
+   `%ProgramData%\HotspotRepeater\` dan `%APPDATA%\HotspotRepeater\`
+   (config/state/log/usage).
 
 ## Build dari source
 
@@ -323,12 +364,14 @@ melihat SSID. Pastikan juga adapter memang mendukung Hosted Network.
 DNS, dan NAT sepenuhnya dalam kendali aplikasi.
 
 **Jalan sesudah reboot tanpa login?**
-Autostart jalan saat login, jadi user harus login (auto-logon bisa).
-Sesudah itu hotspot menyala sendiri bila kedua opsi autostart aktif.
+Ya dengan service terpasang (`service install`): mulai saat boot
+sebagai LocalSystem dan menghidupkan hotspot sebelum login. Tanpa
+service, autostart jalan saat login, jadi user harus login.
 
 **Trafikku dilog?**
 Tanpa log URL/domain. File log mencatat tahap aplikasi, lease DHCP,
-dan counter NAT untuk diagnosis, dan tinggal di mesinmu.
+dan counter NAT untuk diagnosis; `usage.db` menyimpan total byte
+harian per perangkat. Keduanya tinggal di mesinmu.
 
 ## Inspirasi dan afiliasi
 

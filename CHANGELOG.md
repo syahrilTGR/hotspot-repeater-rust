@@ -4,6 +4,31 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.2.0] - 2026-12-31
+
+### Ditambahkan
+
+- Service Windows terpisah pemilik runtime: `service install`
+  memasang service start-otomatis (LocalSystem), memigrasi
+  config/state/log/riwayat ke `%ProgramData%\HotspotRepeater\`
+  (ACL SYSTEM + Administrators). GUI/CLI jadi klien named pipe;
+  menutup/crash GUI tidak memutus hotspot, dan
+  `update <exe-baru>` menukar exe dengan jeda minim selagi radio
+  tetap broadcast.
+- Limit bandwidth per klien (token bucket, kbps per arah, bawaan
+  mati) dan Auto-Fair membagi anggaran total rata ke klien aktif
+  10 detik terakhir; berlaku live dari Pengaturan.
+- Jadwal jam malam per perangkat: pause NAT terjadwal per MAC
+  (default 22:00–06:00, melewati tengah malam), lease DHCP utuh.
+- Mode DNS Upstream/Adblock (AdGuard)/Family (Cloudflare for
+  Families 1.1.1.3)/Custom; mode terfilter tidak di-race melawan
+  DNS upstream/voucher.
+- Riwayat pemakaian harian per perangkat di SQLite (`usage.db`,
+  retensi 90 hari), kolom Hari ini + riwayat 7 hari, backup config
+  5 generasi berputar.
+- Notifikasi tray upstream putus/pulih (sekali per transisi,
+  debounce flap) dan pemberitahuan eskalasi reboot watchdog.
+
 ## [0.1.2] - 2026-12-31
 
 ### Diperbaiki

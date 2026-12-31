@@ -14,17 +14,23 @@
 //! jeda ICS), UI tidak boleh ikut membeku karenanya. Worker dan
 //! tray membangunkan UI dengan `PostMessageW(WM_APP_WAKE)`.
 
-use crate::core::config::{Config, Language, Mode, RouterNet};
-use crate::core::control::{ControlRequest, ControlResponse, Health};
-use crate::core::clients::{format_bytes, format_mac};
+use crate::core::config::{BandwidthLimit, Config, DnsMode, Language, Mode, RouterNet};
+use crate::core::control::{ControlRequest, ControlResponse};
+use crate::core::clients::{format_bytes, format_mac, parse_mac};
+use crate::core::schedule::{
+    format_hhmm, parse_hhmm, NightSchedule, DEFAULT_NIGHT_END, DEFAULT_NIGHT_START,
+};
 use crate::core::i18n::{strings, Strings};
 use crate::core::state::{
     start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS,
 };
 use crate::service::{Service, Snapshot};
+use crate::core::usage::UsageStore;
+use crate::core::watchdog::UpstreamNotification;
 use crate::win::{
-    acquire_single_instance_retry, focus_existing_window, is_admin, local_timestamp,
-    restart_as_admin_with_extra_arg, show_error_message_box, spawn_tray, TrayEvent, TrayHandle,
+    acquire_single_instance_retry, focus_existing_window, is_admin, local_date,
+    local_timestamp, restart_as_admin_with_extra_arg, show_error_message_box,
+    show_info_message_box, spawn_tray, TrayEvent, TrayHandle,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -64,7 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
     TranslateMessage, BS_AUTOCHECKBOX, BS_MULTILINE, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, CBS_DROPDOWNLIST,
     CBS_HASSTRINGS, CB_ADDSTRING, CREATESTRUCTW, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
-    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY,
+    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_NUMBER, ES_PASSWORD, ES_READONLY,
     ES_WANTRETURN, GWLP_USERDATA, HCURSOR, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
     MINMAXINFO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOCOPYBITS,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOZORDER,
@@ -133,6 +139,25 @@ const IDC_AUTO_REBOOT: i32 = 1130;
 const IDC_PAUSE: i32 = 1031;
 const IDC_SETTINGS: i32 = 1032;
 const IDC_SETTINGS_CLOSE: i32 = 1033;
+const IDC_BANDWIDTH_LABEL: i32 = 1034;
+const IDC_BANDWIDTH_PER_CLIENT: i32 = 1035;
+const IDC_BANDWIDTH_PER_CLIENT_UNIT: i32 = 1036;
+const IDC_BANDWIDTH_TOTAL: i32 = 1037;
+const IDC_BANDWIDTH_TOTAL_UNIT: i32 = 1038;
+const IDC_AUTO_FAIR: i32 = 1039;
+const IDC_SCHEDULE_LABEL: i32 = 1040;
+const IDC_SCHEDULE_ENABLED: i32 = 1041;
+const IDC_SCHEDULE_START: i32 = 1042;
+const IDC_SCHEDULE_DASH: i32 = 1043;
+const IDC_SCHEDULE_END: i32 = 1044;
+const IDC_SCHEDULE_SET: i32 = 1045;
+const IDC_SCHEDULE_REMOVE: i32 = 1046;
+const IDC_SCHEDULE_LIST_LABEL: i32 = 1047;
+const IDC_SCHEDULE_LIST: i32 = 1048;
+const IDC_DNS_MODE: i32 = 1049;
+const IDC_DNS_NOTE: i32 = 1050;
+const IDC_HISTORY: i32 = 1051;
+const IDC_NOTIFY_UPSTREAM: i32 = 1052;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -204,10 +229,18 @@ enum Command {
     /// pemilik runtime yang sama dengan tombol GUI, balasan
     /// dikirim sesudah selesai (bukan fire-and-forget).
     Control(ControlRequest, Sender<ControlResponse>),
+    /// Config hasil Simpan GUI: worker legacy menerapkan ke
+    /// runtime lokal, worker klien mengirimnya ke service
+    /// (simpan ProgramData + terapkan hidup).
+    ApplyConfig(Config),
     SetAutostart(bool),
     SetBlacklist(Vec<String>),
     SetPaused(Vec<String>),
     SetAutoReboot(bool),
+    SetNotifyUpstream(bool),
+    SetBandwidth(BandwidthLimit),
+    SetDnsMode(DnsMode, std::net::Ipv4Addr),
+    SetNightSchedules(Vec<NightSchedule>),
     Shutdown,
 }
 
@@ -253,71 +286,16 @@ fn make_wake(hwnd_slot: Arc<AtomicIsize>) -> Wake {
     })
 }
 
-/// Jalankan satu perintah kontrol CLI di worker. Start/Restart
-/// memakai config tersimpan (CLI boleh memperbaruinya dulu);
-/// balasan OK hanya bila keadaan akhir terbukti sesuai perintah
-/// (start = sehat, stop/quit = radio mati), bukan sekadar API
-/// tidak error.
-fn run_control(
-    service: &mut Service,
-    config_path: &std::path::Path,
-    request: ControlRequest,
-) -> ControlResponse {
-    let start_from_config = |service: &mut Service| -> Result<(), String> {
-        let cfg = Config::load(config_path).map_err(|e| e.to_string())?;
-        service.start(&cfg).map_err(|e| e.to_string())
-    };
-    // Start saat sudah sehat adalah no-op sukses: start kedua
-    // membuat runtime baru selagi runtime lama belum di-drop
-    // (DHCP/NAT ganda sesaat, pola setengah jadi yang dicegah).
-    if request == ControlRequest::Start {
-        let (health, summary) = service.status_summary();
-        if health == Health::Healthy {
-            return ControlResponse::ok(summary);
-        }
-    }
-    let result: Result<(), String> = match request {
-        ControlRequest::Start => start_from_config(service),
-        ControlRequest::Stop | ControlRequest::Quit => {
-            service.stop().map_err(|e| e.to_string())
-        }
-        ControlRequest::Restart => service
-            .stop()
-            .map_err(|e| e.to_string())
-            .and_then(|()| start_from_config(service)),
-        ControlRequest::Status => Ok(()),
-    };
-    let (health, summary) = service.status_summary();
-    match result {
-        Err(e) => ControlResponse::err(format!("{e} | {summary}")),
-        Ok(()) => match request {
-            ControlRequest::Start | ControlRequest::Restart
-                if health != Health::Healthy =>
-            {
-                ControlResponse::err(format!(
-                    "start selesai tapi hotspot tidak sehat | {summary}"
-                ))
-            }
-            ControlRequest::Stop | ControlRequest::Quit
-                if health == Health::Healthy =>
-            {
-                ControlResponse::err(format!(
-                    "stop selesai tapi hotspot masih sehat jalan | {summary}"
-                ))
-            }
-            _ => ControlResponse::ok(summary),
-        },
-    }
-}
-
+/// Worker GUI legacy: pemilik runtime di proses GUI (service
+/// tidak terpasang). Perilaku persis sebelum fitur 6.
 fn worker_loop(
     paths: AppPaths,
     cmd_rx: Receiver<Command>,
     snap_tx: Sender<WorkerEvent>,
     wake: Wake,
 ) {
-    let config_path = paths.config.clone();
     let mut service = Service::new(paths);
+    let preserve_radio = std::sync::atomic::AtomicBool::new(false);
     let send_snapshot = |service: &mut Service| {
         let snap_tx_notice = snap_tx.clone();
         let wake_notice = wake.clone();
@@ -349,8 +327,13 @@ fn worker_loop(
                 send_done(CommandKind::Stop);
             }
             Ok(Command::Control(request, reply)) => {
-                let response = run_control(&mut service, &config_path, request);
-                let quit = request == ControlRequest::Quit && response.ok;
+                let quit = request == ControlRequest::Quit;
+                let response = crate::host_control::run_control(
+                    &mut service,
+                    request,
+                    &preserve_radio,
+                );
+                let quit = quit && response.ok;
                 send_snapshot(&mut service);
                 let _ = reply.send(response);
                 if quit {
@@ -358,6 +341,10 @@ fn worker_loop(
                     wake();
                     break;
                 }
+            }
+            Ok(Command::ApplyConfig(cfg)) => {
+                service.apply_config_live(&cfg);
+                send_snapshot(&mut service);
             }
             Ok(Command::SetAutostart(enabled)) => {
                 let _ = service.set_autostart(enabled);
@@ -376,6 +363,22 @@ fn worker_loop(
                 service.set_auto_reboot(enabled);
                 send_snapshot(&mut service);
             }
+            Ok(Command::SetNotifyUpstream(enabled)) => {
+                service.set_notify_upstream(enabled);
+                send_snapshot(&mut service);
+            }
+            Ok(Command::SetBandwidth(limit)) => {
+                service.set_bandwidth_limit(limit);
+                send_snapshot(&mut service);
+            }
+            Ok(Command::SetDnsMode(mode, shared_dns)) => {
+                service.set_dns_mode(mode, shared_dns);
+                send_snapshot(&mut service);
+            }
+            Ok(Command::SetNightSchedules(schedules)) => {
+                service.set_night_schedules(schedules);
+                send_snapshot(&mut service);
+            }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -387,6 +390,278 @@ fn worker_loop(
         } else if last_refresh.elapsed() >= Duration::from_secs(REFRESH_SECS) {
             last_refresh = Instant::now();
             send_snapshot(&mut service);
+        }
+    }
+}
+
+/// Snapshot pengganti saat service tidak menjawab pipe: GUI
+/// tetap bisa Start (menyalakan service lewat SCM), errornya
+/// menjelaskan keadaan SCM apa adanya.
+fn disconnected_snapshot(message: String) -> Snapshot {
+    // Autostart tetap terbaca dari SCM+task walau service
+    // berhenti, supaya checkbox tidak terkunci "tidak diketahui"
+    // justru saat user mau mengubahnya.
+    let autostart_installed = match crate::win::scm::query_service() {
+        Ok(Some(info)) => crate::win::autostart_installed()
+            .ok()
+            .map(|task| info.start_type == 2 && task),
+        _ => None,
+    };
+    Snapshot {
+        owner: "service".to_string(),
+        is_admin: is_admin(),
+        autostart_installed,
+        last_error: Some(message),
+        ..Snapshot::default()
+    }
+}
+
+fn remote_snapshot() -> Snapshot {
+    use crate::win::control::send_control;
+    match send_control(ControlRequest::Snapshot, Duration::from_secs(60)) {
+        Ok(Some(response)) if response.ok => {
+            match serde_json::from_str::<Snapshot>(&response.body) {
+                Ok(snapshot) => snapshot,
+                Err(e) => disconnected_snapshot(format!(
+                    "snapshot service tidak terbaca: {e}"
+                )),
+            }
+        }
+        Ok(Some(response)) => disconnected_snapshot(format!(
+            "service menolak snapshot: {}",
+            response.body
+        )),
+        Ok(None) => {
+            let message = match crate::win::scm::query_service() {
+                Ok(Some(info)) if info.state.process_alive() => format!(
+                    "Service HotspotRepeater {} tapi pipe kontrol \
+                     tidak menjawab; periksa log ProgramData.",
+                    info.state.name()
+                ),
+                Ok(Some(_)) => "Service HotspotRepeater berhenti. \
+                     Tekan Start untuk menyalakan service + hotspot."
+                    .to_string(),
+                Ok(None) => "Service HotspotRepeater tidak terpasang \
+                     lagi; tutup dan jalankan ulang GUI untuk mode \
+                     legacy."
+                    .to_string(),
+                Err(e) => format!("keadaan service tidak terbaca: {e}"),
+            };
+            disconnected_snapshot(message)
+        }
+        Err(e) => disconnected_snapshot(format!(
+            "service tidak menjawab snapshot: {e}"
+        )),
+    }
+}
+
+/// Pastikan proses service jalan (Start GUI saat service
+/// berhenti), lalu tunggu pipe menjawab.
+fn ensure_service_running() -> Result<(), String> {
+    use crate::win::control::send_control;
+    if matches!(
+        send_control(ControlRequest::Status, Duration::from_secs(5)),
+        Ok(Some(_))
+    ) {
+        return Ok(());
+    }
+    crate::win::scm::start_service().map_err(|e| e.to_string())?;
+    for _ in 0..30 {
+        if matches!(
+            send_control(ControlRequest::Status, Duration::from_secs(5)),
+            Ok(Some(_))
+        ) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Err("service start tapi pipe kontrol tidak menjawab dalam 30 detik".into())
+}
+
+/// Kirim satu perintah ke service; balasan error pipe diubah
+/// jadi pesan untuk snapshot GUI.
+fn remote_command(request: ControlRequest) -> Result<ControlResponse, String> {
+    use crate::win::control::send_control;
+    match send_control(request, Duration::from_secs(120)) {
+        Ok(Some(response)) => Ok(response),
+        Ok(None) => Err(
+            "service tidak menjawab pipe kontrol (berhenti?)".to_string(),
+        ),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Worker GUI klien service (fitur 6): tidak memiliki runtime,
+/// semua perintah diterjemahkan ke pipe service dan snapshot
+/// dipoll berkala (termasuk notifikasi tray yang mengantre di
+/// service selagi GUI tertutup). Menutup GUI hanya menghentikan
+/// worker ini; hotspot di service tidak tersentuh.
+fn remote_worker_loop(
+    cmd_rx: Receiver<Command>,
+    snap_tx: Sender<WorkerEvent>,
+    wake: Wake,
+) {
+    let send_snapshot = |error: Option<String>| {
+        let mut snapshot = remote_snapshot();
+        if let Some(error) = error {
+            // Error perintah terakhir menang atas snapshot
+            // sesudahnya, supaya kegagalan Start/Stop terlihat
+            // walau snapshot berikutnya bersih.
+            if snapshot.last_error.is_none() {
+                snapshot.last_error = Some(error);
+            }
+        }
+        let _ = snap_tx.send(WorkerEvent::Snapshot(snapshot));
+        wake();
+    };
+    let send_done = |kind: CommandKind| {
+        let _ = snap_tx.send(WorkerEvent::CommandDone(kind));
+        wake();
+    };
+    send_snapshot(None);
+    let mut last_refresh = Instant::now();
+    loop {
+        match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Command::Start(cfg)) => {
+                let error = ensure_service_running()
+                    .and_then(|()| {
+                        remote_command(ControlRequest::StartConfig(cfg))
+                    })
+                    .and_then(|response| {
+                        if response.ok {
+                            Ok(())
+                        } else {
+                            Err(response.body)
+                        }
+                    })
+                    .err();
+                send_snapshot(error);
+                send_done(CommandKind::Start);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::Stop) => {
+                let error = remote_command(ControlRequest::Stop)
+                    .and_then(|response| {
+                        if response.ok {
+                            Ok(())
+                        } else {
+                            Err(response.body)
+                        }
+                    })
+                    .err();
+                send_snapshot(error);
+                send_done(CommandKind::Stop);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::Control(request, reply)) => {
+                // GUI klien tidak punya pipe server sendiri; ini
+                // hanya jaga-jaga jalur internal, diteruskan apa
+                // adanya ke service (Quit = stop hotspot saja).
+                let response = remote_command(request)
+                    .unwrap_or_else(ControlResponse::err);
+                send_snapshot(None);
+                let _ = reply.send(response);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::ApplyConfig(cfg)) => {
+                let error = match remote_command(
+                    ControlRequest::ApplyConfig(cfg.clone()),
+                ) {
+                    Ok(response) if response.ok => None,
+                    Ok(response) => Some(response.body),
+                    // Service berhenti: tulis langsung config
+                    // ProgramData yang akan dibacanya saat start
+                    // (GUI Administrator punya akses ACL-nya).
+                    Err(_) => cfg
+                        .save(&AppPaths::for_service().config)
+                        .err()
+                        .map(|e| format!("simpan config service gagal: {e}")),
+                };
+                send_snapshot(error);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetAutostart(enabled)) => {
+                // Lewat pipe bila service jalan (host memperbarui
+                // cache snapshot-nya); langsung SCM+task bila
+                // service berhenti.
+                let error = match remote_command(
+                    ControlRequest::SetAutostart(enabled),
+                ) {
+                    Ok(response) if response.ok => None,
+                    Ok(response) => Some(response.body),
+                    Err(_) => {
+                        let direct = crate::win::scm::set_service_start_type(
+                            enabled,
+                        )
+                        .and_then(|()| {
+                            if enabled {
+                                let exe = std::env::current_exe().map_err(
+                                    |e| {
+                                        crate::core::hotspot::WinError::new(
+                                            "autostart",
+                                            0,
+                                            e.to_string(),
+                                        )
+                                    },
+                                )?;
+                                crate::win::install_autostart(&exe)
+                            } else {
+                                crate::win::remove_autostart()
+                            }
+                        });
+                        direct.err().map(|e| e.to_string())
+                    }
+                };
+                send_snapshot(error);
+                send_done(CommandKind::SetAutostart);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetBlacklist(macs)) => {
+                let _ = remote_command(ControlRequest::SetBlacklist(macs));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetPaused(macs)) => {
+                let _ = remote_command(ControlRequest::SetPaused(macs));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetAutoReboot(enabled)) => {
+                let _ = remote_command(ControlRequest::SetAutoReboot(enabled));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetNotifyUpstream(enabled)) => {
+                let _ =
+                    remote_command(ControlRequest::SetNotifyUpstream(enabled));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetBandwidth(limit)) => {
+                let _ = remote_command(ControlRequest::SetBandwidth(limit));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetDnsMode(mode, shared_dns)) => {
+                let _ = remote_command(ControlRequest::SetDnsMode(
+                    mode, shared_dns,
+                ));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::SetNightSchedules(schedules)) => {
+                let _ = remote_command(ControlRequest::SetNightSchedules(
+                    schedules,
+                ));
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
+            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if last_refresh.elapsed() >= Duration::from_secs(REFRESH_SECS) {
+            last_refresh = Instant::now();
+            send_snapshot(None);
         }
     }
 }
@@ -420,7 +695,9 @@ struct Controls {
     lease_label: HWND,
     lease: HWND,
     dns_label: HWND,
+    dns_mode: HWND,
     dns: HWND,
+    dns_note: HWND,
     save: HWND,
     start: HWND,
     stop: HWND,
@@ -434,12 +711,29 @@ struct Controls {
     blacklist_btn: HWND,
     pause_btn: HWND,
     qr_btn: HWND,
+    history_btn: HWND,
     settings_btn: HWND,
     settings_close: HWND,
     anti_sleep: HWND,
     wlan_ps: HWND,
     notify: HWND,
+    notify_upstream: HWND,
     auto_reboot: HWND,
+    bandwidth_label: HWND,
+    bandwidth_per_client: HWND,
+    bandwidth_per_client_unit: HWND,
+    bandwidth_total: HWND,
+    bandwidth_total_unit: HWND,
+    auto_fair: HWND,
+    schedule_label: HWND,
+    schedule_enabled: HWND,
+    schedule_start: HWND,
+    schedule_dash: HWND,
+    schedule_end: HWND,
+    schedule_set: HWND,
+    schedule_remove: HWND,
+    schedule_list_label: HWND,
+    schedule_list: HWND,
     footer: HWND,
 }
 
@@ -473,7 +767,9 @@ impl Controls {
             lease_label: n,
             lease: n,
             dns_label: n,
+            dns_mode: n,
             dns: n,
+            dns_note: n,
             save: n,
             start: n,
             stop: n,
@@ -487,17 +783,34 @@ impl Controls {
             blacklist_btn: n,
             pause_btn: n,
             qr_btn: n,
+            history_btn: n,
             settings_btn: n,
             settings_close: n,
             anti_sleep: n,
             wlan_ps: n,
             notify: n,
+            notify_upstream: n,
             auto_reboot: n,
+            bandwidth_label: n,
+            bandwidth_per_client: n,
+            bandwidth_per_client_unit: n,
+            bandwidth_total: n,
+            bandwidth_total_unit: n,
+            auto_fair: n,
+            schedule_label: n,
+            schedule_enabled: n,
+            schedule_start: n,
+            schedule_dash: n,
+            schedule_end: n,
+            schedule_set: n,
+            schedule_remove: n,
+            schedule_list_label: n,
+            schedule_list: n,
             footer: n,
         }
     }
 
-    fn all(&self) -> [HWND; 47] {
+    fn all(&self) -> [HWND; 66] {
         [
             self.heading,
             self.subtitle,
@@ -525,7 +838,9 @@ impl Controls {
             self.lease_label,
             self.lease,
             self.dns_label,
+            self.dns_mode,
             self.dns,
+            self.dns_note,
             self.save,
             self.start,
             self.stop,
@@ -539,12 +854,29 @@ impl Controls {
             self.blacklist_btn,
             self.pause_btn,
             self.qr_btn,
+            self.history_btn,
             self.settings_btn,
             self.settings_close,
             self.anti_sleep,
             self.wlan_ps,
             self.notify,
+            self.notify_upstream,
             self.auto_reboot,
+            self.bandwidth_label,
+            self.bandwidth_per_client,
+            self.bandwidth_per_client_unit,
+            self.bandwidth_total,
+            self.bandwidth_total_unit,
+            self.auto_fair,
+            self.schedule_label,
+            self.schedule_enabled,
+            self.schedule_start,
+            self.schedule_dash,
+            self.schedule_end,
+            self.schedule_set,
+            self.schedule_remove,
+            self.schedule_list_label,
+            self.schedule_list,
             self.footer,
         ]
     }
@@ -552,6 +884,9 @@ impl Controls {
 
 struct App {
     paths: AppPaths,
+    /// GUI klien Windows Service (fitur 6): runtime milik
+    /// service, Keluar hanya menutup GUI.
+    remote: bool,
     // Form (dimuat dari config, disimpan saat Simpan/Start/toggle).
     mode: Mode,
     language: Language,
@@ -564,7 +899,30 @@ struct App {
     anti_sleep: bool,
     wlan_power_saving_off: bool,
     notify_new_client: bool,
+    notify_upstream: bool,
     auto_reboot: bool,
+    bandwidth_per_client_kbps: u32,
+    bandwidth_total_kbps: u32,
+    bandwidth_auto_fair: bool,
+    night_schedules: Vec<NightSchedule>,
+    /// Mode DNS efektif yang ditampilkan combobox (config lama
+    /// DNS eksplisit tampil Custom) + IP kustom yang
+    /// dipertahankan selagi mode lain dipilih, supaya ganti
+    /// mode bolak-balik tidak menghapus ketikan user.
+    dns_mode: DnsMode,
+    custom_dns: String,
+    /// (mode, DNS dibagikan) terakhir dikirim ke runtime;
+    /// Simpan berulang tanpa perubahan tidak spam log service.
+    dns_applied: (DnsMode, String),
+    /// MAC yang sedang diedit editor jam malam: klien terpilih
+    /// di tabel, atau entri yang dipilih di daftar jadwal
+    /// (perangkat offline tetap bisa diedit/dihapus).
+    schedule_target: Option<String>,
+    /// MAC klien terpilih terakhir; perubahan pilihan memuat
+    /// ulang editor, refresh berkala tidak menimpa ketikan.
+    last_selected_client_mac: Option<String>,
+    schedule_list_labels: Vec<String>,
+    schedule_label_shown: String,
     net: RouterNet,
     show_password: bool,
     config_error: Option<String>,
@@ -610,7 +968,7 @@ struct App {
     upstream_labels: Vec<String>,
     /// Baris tabel klien yang sedang tampil: [nama, IP, upload,
     /// download, status] per baris.
-    clients_shown: Vec<[String; 5]>,
+    clients_shown: Vec<[String; 6]>,
     status_shown: String,
     message_shown: String,
     message_color: COLORREF,
@@ -639,6 +997,7 @@ impl App {
     fn new(
         paths: AppPaths,
         autostart_flag: bool,
+        remote: bool,
         wake: Wake,
         tray_rx: Receiver<TrayEvent>,
         hwnd_slot: Arc<AtomicIsize>,
@@ -652,12 +1011,33 @@ impl App {
         let worker_paths = paths.clone();
         let worker_error = std::thread::Builder::new()
             .name("hotspot-worker".into())
-            .spawn(move || worker_loop(worker_paths, cmd_rx, snap_tx, wake))
+            .spawn(move || {
+                if remote {
+                    remote_worker_loop(cmd_rx, snap_tx, wake)
+                } else {
+                    worker_loop(worker_paths, cmd_rx, snap_tx, wake)
+                }
+            })
             .err()
             .map(|e| format!("worker thread gagal dibuat: {e}"));
         let worker_failed = worker_error.is_some();
+        // Mode efektif untuk combobox: config lama DNS
+        // eksplisit tampil Custom (perilakunya memang itu),
+        // IP-nya dipertahankan sebagai IP kustom.
+        let dns_mode = cfg.effective_dns_mode();
+        let custom_dns = if cfg.net.dns != cfg.net.gateway {
+            cfg.net.dns.clone()
+        } else {
+            String::new()
+        };
+        let dns_applied = (dns_mode, cfg.router_net_for_runtime().dns);
         Self {
-            pending_auto_start: autostart_flag && cfg.auto_start_hotspot,
+            // Service memiliki auto-start boot; GUI klien yang
+            // dibuka task logon tidak menyalakan hotspot sendiri
+            // (itu akan mengalahkan autostart mati).
+            pending_auto_start: !remote
+                && autostart_flag
+                && cfg.auto_start_hotspot,
             mode: cfg.mode,
             language: cfg.language,
             ssid: cfg.ssid,
@@ -669,7 +1049,19 @@ impl App {
             anti_sleep: cfg.anti_sleep,
             wlan_power_saving_off: cfg.wlan_power_saving_off,
             notify_new_client: cfg.notify_new_client,
+            notify_upstream: cfg.notify_upstream,
             auto_reboot: cfg.auto_reboot,
+            bandwidth_per_client_kbps: cfg.bandwidth_per_client_kbps,
+            bandwidth_total_kbps: cfg.bandwidth_total_kbps,
+            bandwidth_auto_fair: cfg.bandwidth_auto_fair,
+            night_schedules: cfg.night_schedules,
+            dns_mode,
+            custom_dns,
+            dns_applied,
+            schedule_target: None,
+            last_selected_client_mac: None,
+            schedule_list_labels: Vec::new(),
+            schedule_label_shown: String::new(),
             net: cfg.net,
             show_password: false,
             config_error,
@@ -689,6 +1081,7 @@ impl App {
             tray_rx,
             tray: None,
             paths,
+            remote,
             pending_quit: false,
             quitting: false,
             destroy_posted: false,
@@ -739,9 +1132,264 @@ impl App {
             anti_sleep: self.anti_sleep,
             wlan_power_saving_off: self.wlan_power_saving_off,
             notify_new_client: self.notify_new_client,
+            notify_upstream: self.notify_upstream,
             auto_reboot: self.auto_reboot,
+            bandwidth_per_client_kbps: self.bandwidth_per_client_kbps,
+            bandwidth_total_kbps: self.bandwidth_total_kbps,
+            bandwidth_auto_fair: self.bandwidth_auto_fair,
+            night_schedules: self.night_schedules.clone(),
+            dns_mode: self.dns_mode,
             net: self.net.clone(),
         }
+    }
+
+    fn bandwidth_limit(&self) -> BandwidthLimit {
+        BandwidthLimit {
+            per_client_kbps: self.bandwidth_per_client_kbps,
+            total_kbps: self.bandwidth_total_kbps,
+            auto_fair: self.bandwidth_auto_fair,
+        }
+    }
+
+    /// Baca+validasi field bandwidth dari kontrol Pengaturan.
+    /// Kosong = 0 (mati). Bukan angka / di luar rentang /
+    /// Auto-Fair tanpa total = error yang ditampilkan, config
+    /// tidak disimpan (pola yang sama dengan setting jaringan).
+    fn bandwidth_from_controls(&self) -> Result<BandwidthLimit, String> {
+        if !self.controls_created {
+            let limit = self.bandwidth_limit();
+            limit.validate()?;
+            return Ok(limit);
+        }
+        let parse = |hwnd: HWND, label: &str| -> Result<u32, String> {
+            let text = get_text(hwnd);
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok(0);
+            }
+            text.parse::<u32>()
+                .map_err(|_| format!("{label} harus angka kbps, bukan \"{text}\""))
+        };
+        let limit = BandwidthLimit {
+            per_client_kbps: parse(
+                self.controls.bandwidth_per_client,
+                "bandwidth per klien",
+            )?,
+            total_kbps: parse(self.controls.bandwidth_total, "bandwidth total")?,
+            auto_fair: is_checked(self.controls.auto_fair),
+        };
+        limit.validate()?;
+        Ok(limit)
+    }
+
+    /// Terapkan limit bandwidth tersimpan ke runtime hidup
+    /// (tanpa restart hotspot), pola SetAutoReboot/SetPaused.
+    fn apply_bandwidth_runtime(&self) {
+        let _ = self.cmd_tx.send(Command::SetBandwidth(self.bandwidth_limit()));
+    }
+
+    /// Terapkan mode DNS tersimpan ke forwarder hidup (tanpa
+    /// restart hotspot), pola apply_bandwidth_runtime. Hanya
+    /// dikirim bila berubah dari yang terakhir diterapkan;
+    /// Start berikutnya membaca mode yang sama dari config.
+    fn apply_dns_runtime(&mut self) {
+        let shared = self.net.dns.clone();
+        if self.dns_applied == (self.dns_mode, shared.clone()) {
+            return;
+        }
+        let gateway: std::net::Ipv4Addr = self
+            .net
+            .gateway
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(192, 168, 50, 1));
+        let shared_ip = shared.parse().unwrap_or(gateway);
+        self.dns_applied = (self.dns_mode, shared);
+        let _ = self
+            .cmd_tx
+            .send(Command::SetDnsMode(self.dns_mode, shared_ip));
+    }
+
+    /// Isi ulang combobox mode DNS dalam bahasa aktif,
+    /// pilihan mengikuti `dns_mode` (urutan DnsMode::ALL).
+    fn fill_dns_mode_combo(&self) {
+        if !self.controls_created {
+            return;
+        }
+        let t = self.t();
+        let labels = [
+            t.dns_mode_upstream,
+            t.dns_mode_adblock,
+            t.dns_mode_family,
+            t.dns_mode_custom,
+        ];
+        let _guard = UpdateGuard::new();
+        unsafe {
+            SendMessageW(self.controls.dns_mode, CB_RESETCONTENT, None, None);
+            for label in labels {
+                let label_w = wide(label);
+                SendMessageW(
+                    self.controls.dns_mode,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(label_w.as_ptr() as isize)),
+                );
+            }
+            let sel = DnsMode::ALL
+                .iter()
+                .position(|m| *m == self.dns_mode)
+                .unwrap_or(0);
+            SendMessageW(
+                self.controls.dns_mode,
+                CB_SETCURSEL,
+                Some(WPARAM(sel)),
+                None,
+            );
+        }
+    }
+
+    /// Muat jadwal MAC ini ke editor jam malam (atau default
+    /// 22:00-06:00 belum aktif bila belum ada jadwalnya) dan
+    /// jadikan MAC itu target Terapkan/Hapus.
+    fn load_schedule_editor(&mut self, mac: &str) {
+        // Target ternormalisasi "AA-BB-.." bila MAC-nya sah,
+        // supaya label/upsert konsisten dari jalur mana pun.
+        self.schedule_target = Some(match parse_mac(mac) {
+            Some(bytes) => format_mac(bytes),
+            None => mac.to_string(),
+        });
+        if !self.controls_created {
+            return;
+        }
+        let entry = self
+            .night_schedules
+            .iter()
+            .find(|s| same_schedule_mac(&s.mac, mac));
+        let _guard = UpdateGuard::new();
+        match entry {
+            Some(entry) => {
+                set_checked(self.controls.schedule_enabled, entry.enabled);
+                set_text(self.controls.schedule_start, &entry.start.clone());
+                set_text(self.controls.schedule_end, &entry.end.clone());
+            }
+            None => {
+                set_checked(self.controls.schedule_enabled, false);
+                set_text(self.controls.schedule_start, DEFAULT_NIGHT_START);
+                set_text(self.controls.schedule_end, DEFAULT_NIGHT_END);
+            }
+        }
+    }
+
+    /// Label daftar jadwal (combobox): MAC, jendela, aktif/mati,
+    /// hostname bila perangkatnya sedang dikenal snapshot.
+    fn schedule_labels(&self) -> Vec<String> {
+        let t = self.t();
+        if self.night_schedules.is_empty() {
+            return vec![t.schedule_none.to_string()];
+        }
+        self.night_schedules
+            .iter()
+            .map(|s| {
+                let hostname = parse_mac(&s.mac).and_then(|mac| {
+                    self.snapshot
+                        .clients
+                        .iter()
+                        .find(|c| c.mac == mac)
+                        .and_then(|c| c.hostname.clone())
+                });
+                match hostname {
+                    Some(name) => format!(
+                        "{}  {}  {} ({name})",
+                        s.mac,
+                        s.window_label(),
+                        if s.enabled { t.schedule_on } else { t.schedule_off }
+                    ),
+                    None => format!(
+                        "{}  {}  {}",
+                        s.mac,
+                        s.window_label(),
+                        if s.enabled { t.schedule_on } else { t.schedule_off }
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// Simpan daftar jadwal sesudah Terapkan/Hapus dan kirim ke
+    /// runtime hidup. Simpan gagal (mis. setting bandwidth
+    /// tidak valid) = daftar dikembalikan seperti semula,
+    /// runtime tidak disentuh: disk dan runtime tidak boleh
+    /// diam-diam berbeda.
+    fn persist_schedules(&mut self, backup: Vec<NightSchedule>) {
+        self.sync_form_from_controls();
+        self.local_error = None;
+        self.save_config();
+        if self.local_error.is_some() {
+            self.night_schedules = backup;
+            return;
+        }
+        let _ = self
+            .cmd_tx
+            .send(Command::SetNightSchedules(self.night_schedules.clone()));
+        self.local_info = Some(self.t().saved.to_string());
+    }
+
+    /// Tombol Riwayat: daftar pemakaian 7 hari terakhir dari
+    /// SQLite (koneksi baca terpisah; WAL membuat ini tidak
+    /// terhalang flush worker). Angka hari ini di sini adalah
+    /// yang sudah ter-flush (maks 60 detik tertinggal dari
+    /// kolom Hari ini di tabel, yang ikut menghitung pending).
+    fn show_usage_history(&mut self) {
+        let t = self.t();
+        let decimal = match self.language {
+            Language::Id => ',',
+            Language::En => '.',
+        };
+        let today = local_date();
+        let result = UsageStore::open(&self.paths.usage).and_then(|store| {
+            Ok((
+                store.totals_since(today, 7)?,
+                store.history(today, 7)?,
+            ))
+        });
+        let (devices, daily) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                show_error_message_box(t.history_title, &e);
+                return;
+            }
+        };
+        if devices.is_empty() {
+            show_info_message_box(t.history_title, t.history_empty);
+            return;
+        }
+        let mut text = String::from(t.history_devices);
+        for d in &devices {
+            let name = d.hostname.as_deref().unwrap_or(&d.mac);
+            text.push_str(&format!(
+                "\n{name} ({}): \u{2191} {} \u{2193} {} = {}",
+                d.mac,
+                format_bytes(d.upload_bytes, decimal),
+                format_bytes(d.download_bytes, decimal),
+                format_bytes(d.total_bytes(), decimal),
+            ));
+        }
+        text.push_str(&format!("\n\n{}", t.history_daily));
+        // MessageBox bukan tabel: batasi baris harian supaya
+        // dialog tetap terbaca; total per perangkat di atas
+        // selalu lengkap untuk 7 hari.
+        for row in daily.iter().take(40) {
+            let name = row.hostname.as_deref().unwrap_or(&row.mac);
+            text.push_str(&format!(
+                "\n{} {name}: \u{2191} {} \u{2193} {}",
+                row.date,
+                format_bytes(row.upload_bytes, decimal),
+                format_bytes(row.download_bytes, decimal),
+            ));
+        }
+        if daily.len() > 40 {
+            text.push_str(&format!("\n\u{2026} (+{})", daily.len() - 40));
+        }
+        show_info_message_box(t.history_title, &text);
     }
 
     fn save_config(&mut self) {
@@ -750,14 +1398,46 @@ impl App {
     }
 
     fn save_config_with_autostart(&mut self, autostart: bool) {
+        match self.bandwidth_from_controls() {
+            Ok(limit) => {
+                self.bandwidth_per_client_kbps = limit.per_client_kbps;
+                self.bandwidth_total_kbps = limit.total_kbps;
+                self.bandwidth_auto_fair = limit.auto_fair;
+            }
+            Err(e) => {
+                self.local_error = Some(format!("Setting bandwidth tidak valid: {e}"));
+                return;
+            }
+        }
+        // Custom wajib IP eksplisit selain gateway: kosong/
+        // gateway berarti tidak ada resolver kustom, dan
+        // diam-diam jatuh ke upstream mengkhianati pilihan.
+        if self.dns_mode == DnsMode::Custom {
+            let gateway_ip = self.net.gateway.trim().parse::<std::net::Ipv4Addr>();
+            let custom_ok = self
+                .custom_dns
+                .trim()
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| gateway_ip.map_or(true, |gw| ip != gw));
+            if !custom_ok {
+                self.local_error = Some(self.t().dns_custom_invalid.to_string());
+                return;
+            }
+        }
         if let Err(e) = self.net.validate() {
             self.local_error = Some(format!("Setting jaringan tidak valid: {e}"));
             return;
         }
-        if let Err(e) = self.form_config(autostart).save(&self.paths.config) {
+        let cfg = self.form_config(autostart);
+        if let Err(e) = cfg.save(&self.paths.config) {
             self.local_error = Some(format!("gagal menyimpan konfigurasi: {e}"));
         } else {
             self.config_error = None;
+            // GUI klien: config yang sama didorong ke service
+            // (simpan ProgramData + terapkan hidup) supaya tidak
+            // split-brain dengan file yang dibaca service.
+            // Worker legacy cukup menerapkan hidupnya.
+            let _ = self.cmd_tx.send(Command::ApplyConfig(cfg));
         }
     }
 
@@ -773,10 +1453,42 @@ impl App {
         self.net.gateway = get_text(self.controls.gateway);
         self.net.pool_start = get_text(self.controls.pool_start);
         self.net.pool_end = get_text(self.controls.pool_end);
-        self.net.dns = get_text(self.controls.dns);
+        // Mode DNS dari combobox; edit IP hanya bermakna
+        // Custom. Kecuali Custom, DNS dibagikan = gateway
+        // (forwarder menerapkan mode), IP kustom dipertahankan
+        // di custom_dns untuk ganti mode bolak-balik.
+        let dns_sel = unsafe {
+            SendMessageW(self.controls.dns_mode, CB_GETCURSEL, None, None).0
+        };
+        if dns_sel >= 0 {
+            if let Some(mode) = DnsMode::ALL.get(dns_sel as usize) {
+                self.dns_mode = *mode;
+            }
+        }
+        self.custom_dns = get_text(self.controls.dns).trim().to_string();
+        self.net.dns = if self.dns_mode == DnsMode::Custom {
+            self.custom_dns.clone()
+        } else {
+            self.net.gateway.clone()
+        };
         if let Ok(hours) = get_text(self.controls.lease).trim().parse::<u32>() {
             self.net.lease_secs = hours.saturating_mul(3600);
         }
+        // Angka bandwidth yang sah dicerminkan ke field; yang
+        // tidak sah dibiarkan, gerbang save_config yang menolak
+        // dengan pesan (field lama tidak tertimpa sampah).
+        let parse_kbps = |hwnd: HWND| -> Option<u32> {
+            let text = get_text(hwnd);
+            let text = text.trim();
+            if text.is_empty() { Some(0) } else { text.parse::<u32>().ok() }
+        };
+        if let Some(v) = parse_kbps(self.controls.bandwidth_per_client) {
+            self.bandwidth_per_client_kbps = v;
+        }
+        if let Some(v) = parse_kbps(self.controls.bandwidth_total) {
+            self.bandwidth_total_kbps = v;
+        }
+        self.bandwidth_auto_fair = is_checked(self.controls.auto_fair);
         let sel = unsafe {
             SendMessageW(self.controls.upstream, CB_GETCURSEL, None, None).0
         };
@@ -901,7 +1613,14 @@ impl App {
     }
 
     fn request_quit(&mut self) {
-        // Keluar = stop hotspot + restore ICS dulu, baru tutup.
+        if self.remote {
+            // GUI klien service: Keluar hanya menutup GUI.
+            // Runtime/hotspot milik service dan tetap jalan;
+            // Stop adalah tombol terpisah yang eksplisit.
+            self.close_now();
+            return;
+        }
+        // Keluar legacy = stop hotspot + restore ICS dulu, baru tutup.
         // Hotspot yang ditinggal menyala tanpa aplikasi membuat
         // sharing keluarga tidak pernah di-restore.
         if self.worker_failed {
@@ -925,7 +1644,7 @@ impl App {
             self.request_stop();
         } else if self.snapshot.can_stop {
             // Radio/state masih ada tapi bukan Administrator:
-            // jangan keluar senyap meninggalkan hotspot broadcast
+            // jangan keluar senyap meninggalkan SSID broadcast
             // tanpa runtime. Tampilkan jendela + banner restart
             // as Administrator; Keluar sesudah itu mematikan
             // radio bersih dulu.
@@ -1099,6 +1818,46 @@ impl App {
                             }
                         }
                     }
+                    // Balloon upstream: transisi watchdog yang
+                    // sudah disaring tracker service (sekali per
+                    // putus/pulih, debounce flap, eskalasi
+                    // reboot terpisah). Flag GUI diperiksa lagi
+                    // di sini supaya config mati tidak pernah
+                    // memballoon walau service belum tahu.
+                    if self.notify_upstream {
+                        if let Some(tray) = &self.tray {
+                            let t = self.t();
+                            for notification in &snapshot.upstream_notifications {
+                                let (title, body) = match notification {
+                                    UpstreamNotification::Down {
+                                        reconnecting: true,
+                                    } => (
+                                        t.upstream_notify_down,
+                                        t.upstream_notify_down_reconnect,
+                                    ),
+                                    UpstreamNotification::Down {
+                                        reconnecting: false,
+                                    } => (
+                                        t.upstream_notify_down,
+                                        t.upstream_notify_down_waiting,
+                                    ),
+                                    UpstreamNotification::Recovered => (
+                                        t.upstream_notify_recovered,
+                                        t.upstream_notify_recovered_body,
+                                    ),
+                                    UpstreamNotification::RebootScheduled => (
+                                        t.upstream_notify_reboot,
+                                        t.upstream_notify_reboot_scheduled,
+                                    ),
+                                    UpstreamNotification::RebootHeld => (
+                                        t.upstream_notify_reboot,
+                                        t.upstream_notify_reboot_held,
+                                    ),
+                                };
+                                tray.notify(title, body);
+                            }
+                        }
+                    }
                     let first = !self.have_snapshot;
                     self.have_snapshot = true;
                     self.recovering = snapshot.recovering;
@@ -1265,6 +2024,17 @@ fn repaint_all(hwnd: HWND) {
     }
 }
 
+/// Dua string MAC menunjuk perangkat yang sama? String sama
+/// persis, atau hasil parse sama (config manual bisa beda
+/// huruf besar/kecil atau pemisah).
+fn same_schedule_mac(a: &str, b: &str) -> bool {
+    a == b
+        || match (parse_mac(a), parse_mac(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+}
+
 /// Indeks baris terpilih di tabel klien (ListView), -1 bila tidak
 /// ada.
 fn clients_selected(hwnd: HWND) -> isize {
@@ -1282,11 +2052,14 @@ fn clients_selected(hwnd: HWND) -> isize {
 /// Pasang header kolom tabel klien. Dipanggil saat kontrol dibuat
 /// dan saat bahasa berubah (LVM_SETCOLUMNW menimpa teksnya).
 fn set_client_columns(hwnd: HWND, t: &Strings) {
-    let headers: [(&str, bool); 5] = [
+    // Upload/Download = sesi Start berjalan; Hari ini =
+    // total tanggal lokal lintas sesi dari riwayat SQLite.
+    let headers: [(&str, bool); 6] = [
         (t.col_name, false),
         ("IP", false),
         ("Upload", true),
         ("Download", true),
+        (t.col_today, true),
         (t.col_status, false),
     ];
     for (i, (text, right)) in headers.iter().enumerate() {
@@ -1332,7 +2105,7 @@ fn set_client_cell(hwnd: HWND, row: i32, col: i32, text: &str) {
     }
 }
 
-fn insert_client_row(hwnd: HWND, row: i32, cells: &[String; 5]) {
+fn insert_client_row(hwnd: HWND, row: i32, cells: &[String; 6]) {
     let mut text_w = wide(&cells[0]);
     let mut item: LVITEMW = unsafe { std::mem::zeroed() };
     item.mask = LVIF_TEXT;
@@ -1369,12 +2142,15 @@ fn select_client_row(hwnd: HWND, row: i32) {
 /// sisa, kolom lain tetap. Dipanggil dari layout.
 fn size_client_columns(hwnd: HWND, total_w: i32, dpi: u32) {
     let s = |v: i32| scale(v, dpi);
-    let ip = s(118);
-    let up = s(92);
-    let down = s(92);
-    let status = s(104);
-    let name = (total_w - ip - up - down - status - s(4)).max(s(90));
-    for (i, cx) in [name, ip, up, down, status].iter().enumerate() {
+    let ip = s(98);
+    let up = s(70);
+    let down = s(70);
+    let today = s(74);
+    // Status memuat tanda jam malam + jendelanya
+    // ("jam malam 22:00-06:00"), bukan cuma blacklist/pause.
+    let status = s(124);
+    let name = (total_w - ip - up - down - today - status - s(4)).max(s(80));
+    for (i, cx) in [name, ip, up, down, today, status].iter().enumerate() {
         unsafe {
             SendMessageW(
                 hwnd,
@@ -1473,7 +2249,7 @@ impl App {
                 );
             }
         }
-        for hwnd in [c.subtitle, c.footer] {
+        for hwnd in [c.subtitle, c.footer, c.dns_note] {
             unsafe {
                 SendMessageW(
                     hwnd,
@@ -1484,7 +2260,9 @@ impl App {
             }
         }
         for hwnd in c.all() {
-            if hwnd != c.heading && hwnd != c.subtitle && hwnd != c.footer {
+            if hwnd != c.heading && hwnd != c.subtitle && hwnd != c.footer
+                && hwnd != c.dns_note
+            {
                 unsafe {
                     SendMessageW(
                         hwnd,
@@ -1720,12 +2498,40 @@ impl App {
         c.pool_end = self.create_setting("EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32, IDC_POOL_END, f)?;
         c.lease_label = net_label(self, "Lease (jam):")?;
         c.lease = self.create_setting("EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32, IDC_LEASE, f)?;
-        c.dns_label = net_label(self, "DNS:")?;
+        c.dns_label = net_label(self, t.dns_label)?;
+        // Mode DNS forwarder (combobox) + IP kustom di kanannya
+        // (hanya aktif mode Custom) + catatan captive portal.
+        c.dns_mode = self.create_setting(
+            "COMBOBOX", "",
+            child | tab | vscroll | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32,
+            IDC_DNS_MODE, f)?;
         c.dns = self.create_setting("EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32, IDC_DNS, f)?;
+        c.dns_note = self.create_setting(
+            "STATIC", t.dns_note, child | SS_NOPREFIX, IDC_DNS_NOTE, self.font_small)?;
+        // Limit bandwidth: dua edit angka (kbps, 0 = mati) +
+        // checkbox Auto-Fair di deretan checkbox bawah.
+        // ES_NUMBER menolak huruf di ketikan; validasi rentang
+        // tetap di bandwidth_from_controls saat Simpan/Tutup.
+        c.bandwidth_label = self.create_setting(
+            "STATIC", t.bandwidth_label, child | SS_NOPREFIX, IDC_BANDWIDTH_LABEL, f)?;
+        c.bandwidth_per_client = self.create_setting(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+            IDC_BANDWIDTH_PER_CLIENT, f)?;
+        c.bandwidth_per_client_unit = self.create_setting(
+            "STATIC", t.bandwidth_per_client, child | SS_NOPREFIX,
+            IDC_BANDWIDTH_PER_CLIENT_UNIT, f)?;
+        c.bandwidth_total = self.create_setting(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+            IDC_BANDWIDTH_TOTAL, f)?;
+        c.bandwidth_total_unit = self.create_setting(
+            "STATIC", t.bandwidth_total, child | SS_NOPREFIX,
+            IDC_BANDWIDTH_TOTAL_UNIT, f)?;
         c.save = self.create_setting("BUTTON", t.save, child | tab, IDC_SAVE, f)?;
         c.start = self.create_control("BUTTON", "&Start", child | tab, IDC_START, f)?;
         c.stop = self.create_control("BUTTON", "S&top", child | tab, IDC_STOP, f)?;
         c.qr_btn = self.create_control("BUTTON", t.qr_button, child | tab, IDC_QR, f)?;
+        c.history_btn = self.create_control(
+            "BUTTON", t.history_button, child | tab, IDC_HISTORY, f)?;
         c.settings_btn =
             self.create_control("BUTTON", t.settings, child | tab, IDC_SETTINGS, f)?;
         c.settings_close =
@@ -1770,10 +2576,18 @@ impl App {
             "BUTTON", t.notify_new_client,
             child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
             IDC_NOTIFY, f)?;
+        c.notify_upstream = self.create_setting(
+            "BUTTON", t.notify_upstream,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_NOTIFY_UPSTREAM, f)?;
         c.auto_reboot = self.create_setting(
             "BUTTON", t.auto_reboot,
             child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
             IDC_AUTO_REBOOT, f)?;
+        c.auto_fair = self.create_setting(
+            "BUTTON", t.auto_fair,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_AUTO_FAIR, f)?;
         c.separator_clients = self.create_control(
             "STATIC",
             "",
@@ -1831,6 +2645,42 @@ impl App {
             IDC_FOOTER,
             self.font_small,
         )?;
+        // Editor + daftar jadwal jam malam per perangkat, di
+        // bawah tombol blacklist/pause. Dibuat sesudah footer
+        // supaya dropdown daftar jadwal tidak tertutup footer.
+        // Pilih klien di tabel (atau entri di daftar) -> atur
+        // jam + Aktif -> Terapkan. Mode Router saja yang
+        // menegakkan (pause NAT); daftar/Hapus tetap bisa di ICS.
+        c.schedule_label = self.create_control(
+            "STATIC", t.schedule_label, child | SS_NOPREFIX,
+            IDC_SCHEDULE_LABEL, f)?;
+        c.schedule_enabled = self.create_control(
+            "BUTTON", t.schedule_enabled,
+            child | tab | BS_AUTOCHECKBOX as u32,
+            IDC_SCHEDULE_ENABLED, f)?;
+        c.schedule_start = self.create_control(
+            "EDIT", DEFAULT_NIGHT_START,
+            child | tab | border | ES_AUTOHSCROLL as u32,
+            IDC_SCHEDULE_START, f)?;
+        c.schedule_dash = self.create_control(
+            "STATIC", "-", child | SS_NOPREFIX, IDC_SCHEDULE_DASH, f)?;
+        c.schedule_end = self.create_control(
+            "EDIT", DEFAULT_NIGHT_END,
+            child | tab | border | ES_AUTOHSCROLL as u32,
+            IDC_SCHEDULE_END, f)?;
+        c.schedule_set = self.create_control(
+            "BUTTON", t.schedule_set, child | tab, IDC_SCHEDULE_SET, f)?;
+        c.schedule_remove = self.create_control(
+            "BUTTON", t.schedule_remove, child | tab,
+            IDC_SCHEDULE_REMOVE, f)?;
+        c.schedule_list_label = self.create_control(
+            "STATIC", t.schedule_list_label, child | SS_NOPREFIX,
+            IDC_SCHEDULE_LIST_LABEL, f)?;
+        c.schedule_list = self.create_control(
+            "COMBOBOX", "",
+            child | tab | vscroll | CBS_DROPDOWNLIST as u32
+                | CBS_HASSTRINGS as u32,
+            IDC_SCHEDULE_LIST, f)?;
         self.controls = c;
         self.controls_created = true;
 
@@ -1842,12 +2692,18 @@ impl App {
             set_text(self.controls.pool_start, &self.net.pool_start.clone());
             set_text(self.controls.pool_end, &self.net.pool_end.clone());
             set_text(self.controls.lease, &(self.net.lease_secs / 3600).to_string());
-            set_text(self.controls.dns, &self.net.dns.clone());
+            set_text(self.controls.dns, &self.custom_dns.clone());
             set_checked(self.controls.auto_start, self.auto_start_hotspot);
             set_checked(self.controls.anti_sleep, self.anti_sleep);
             set_checked(self.controls.wlan_ps, self.wlan_power_saving_off);
             set_checked(self.controls.notify, self.notify_new_client);
+            set_checked(self.controls.notify_upstream, self.notify_upstream);
             set_checked(self.controls.auto_reboot, self.auto_reboot);
+            set_text(self.controls.bandwidth_per_client,
+                &self.bandwidth_per_client_kbps.to_string());
+            set_text(self.controls.bandwidth_total,
+                &self.bandwidth_total_kbps.to_string());
+            set_checked(self.controls.auto_fair, self.bandwidth_auto_fair);
             set_checked(self.controls.show_password, self.show_password);
             for label in ["Bahasa Indonesia", "English"] {
                 let label_w = wide(label);
@@ -1870,6 +2726,7 @@ impl App {
                 }
             }
         }
+        self.fill_dns_mode_combo();
         self.layout();
         self.layout_settings();
         self.refresh_ui();
@@ -1933,12 +2790,13 @@ impl App {
         move_window(c.message, x, y, w, s(42), true);
         y += s(42) + s(8);
 
-        let button_w = s(110);
+        let button_w = s(100);
         let gap = s(8);
         move_window(c.start, x, y, button_w, s(30), true);
         move_window(c.stop, x + button_w + gap, y, button_w, s(30), true);
         move_window(c.qr_btn, x + (button_w + gap) * 2, y, button_w, s(30), true);
-        move_window(c.settings_btn, x + (button_w + gap) * 3, y, button_w, s(30), true);
+        move_window(c.history_btn, x + (button_w + gap) * 3, y, button_w, s(30), true);
+        move_window(c.settings_btn, x + (button_w + gap) * 4, y, button_w, s(30), true);
         y += s(30);
         move_window(c.separator_clients, x, y + s(4), w, s(2), true);
         y += s(10);
@@ -1951,11 +2809,38 @@ impl App {
             .max(s(13))
             + s(4);
         let footer_y = (client_h - s(8) - footer_h).max(y);
-        let clients_h = (footer_y - s(6) - s(34) - y).max(0);
+        // Di bawah tabel: blacklist/pause, editor jam malam,
+        // daftar jadwal. Tabel menyerap sisanya.
+        let clients_h = (footer_y - s(106) - y).max(0);
         move_window(c.clients, x, y, w, clients_h, true);
         size_client_columns(c.clients, w, dpi);
-        move_window(c.blacklist_btn, x, y + clients_h + s(6), s(220), s(28), true);
-        move_window(c.pause_btn, x + s(228), y + clients_h + s(6), s(220), s(28), true);
+        let row1 = y + clients_h + s(6);
+        move_window(c.blacklist_btn, x, row1, s(220), s(28), true);
+        move_window(c.pause_btn, x + s(228), row1, s(220), s(28), true);
+        let row2 = row1 + s(34);
+        let mut sx = x;
+        move_window(c.schedule_label, sx, row2 + s(5), s(120), s(18), true);
+        sx += s(124);
+        move_window(c.schedule_enabled, sx, row2, s(62), s(28), true);
+        sx += s(66);
+        move_window(c.schedule_start, sx, row2, s(54), s(28), true);
+        sx += s(56);
+        move_window(c.schedule_dash, sx, row2 + s(5), s(12), s(18), true);
+        sx += s(14);
+        move_window(c.schedule_end, sx, row2, s(54), s(28), true);
+        sx += s(58);
+        move_window(c.schedule_set, sx, row2, s(84), s(28), true);
+        sx += s(88);
+        move_window(c.schedule_remove, sx, row2, s(84), s(28), true);
+        let row3 = row2 + s(34);
+        move_window(c.schedule_list_label, x, row3 + s(5), s(120), s(18), true);
+        // Tinggi combobox = tinggi dropdown-nya; tampilan
+        // tertutup hanya sebaris, dropdown membuka ke bawah
+        // menimpa footer sesaat (pola upstream/bahasa).
+        move_window(
+            c.schedule_list, x + s(124), row3, (w - s(124)).max(s(120)),
+            s(140), true,
+        );
         move_window(c.footer, x, footer_y, w, footer_h, true);
     }
 
@@ -1997,14 +2882,30 @@ impl App {
         y += s(26) + s(6);
         move_window(c.gateway_label, x, y + s(5), label_w, s(18), true);
         move_window(c.gateway, field_x, y, s(150), s(26), true);
-        move_window(c.dns_label, field_x + s(162), y + s(5), s(40), s(18), true);
-        move_window(c.dns, field_x + s(204), y, s(150), s(26), true);
         y += s(26) + s(6);
+        // Baris DNS: label + combobox mode + IP kustom, lalu
+        // catatan captive portal selebar dialog di bawahnya.
+        // Tinggi combobox = tinggi dropdown (pola upstream).
+        move_window(c.dns_label, x, y + s(5), label_w, s(18), true);
+        move_window(c.dns_mode, field_x, y, s(300), s(120), true);
+        move_window(c.dns, field_x + s(308), y, s(136), s(26), true);
+        y += s(26) + s(4);
+        let dns_note_h = self
+            .measure_text_h(self.t().dns_note, self.font_small, w)
+            .max(s(16));
+        move_window(c.dns_note, x, y, w, dns_note_h, true);
+        y += dns_note_h + s(6);
         move_window(c.pool_label, x, y + s(5), label_w, s(18), true);
         move_window(c.pool_start, field_x, y, s(150), s(26), true);
         move_window(c.pool_end, field_x + s(158), y, s(150), s(26), true);
         move_window(c.lease_label, field_x + s(316), y + s(5), s(76), s(18), true);
         move_window(c.lease, field_x + s(394), y, s(50), s(26), true);
+        y += s(26) + s(6);
+        move_window(c.bandwidth_label, x, y + s(5), label_w, s(18), true);
+        move_window(c.bandwidth_per_client, field_x, y, s(96), s(26), true);
+        move_window(c.bandwidth_per_client_unit, field_x + s(100), y + s(5), s(104), s(18), true);
+        move_window(c.bandwidth_total, field_x + s(208), y, s(96), s(26), true);
+        move_window(c.bandwidth_total_unit, field_x + s(308), y + s(5), s(120), s(18), true);
         y += s(26) + s(8);
         move_window(c.separator_form, x, y + s(4), w, s(2), true);
         y += s(10);
@@ -2028,8 +2929,37 @@ impl App {
         for (hwnd, text) in [
             (c.anti_sleep, t.anti_sleep),
             (c.wlan_ps, t.wlan_power_saving_off),
-            (c.notify, t.notify_new_client),
+        ] {
+            let h = self.measure_text_h(text, self.font, w - s(22)).max(s(24));
+            move_window(hwnd, x, y, w, h, true);
+            y += h;
+        }
+        // Dua checkbox notifikasi berdampingan separuh lebar:
+        // dialog Pengaturan tidak bertambah tinggi (layar
+        // target 1280x800 scaling 125% sudah ketat), label
+        // yang wrap menaikkan baris ini saja.
+        let notify_w = (w - s(8)) / 2;
+        let notify_h = self
+            .measure_text_h(t.notify_new_client, self.font, notify_w - s(22))
+            .max(self.measure_text_h(
+                t.notify_upstream,
+                self.font,
+                w - notify_w - s(8) - s(22),
+            ))
+            .max(s(24));
+        move_window(c.notify, x, y, notify_w, notify_h, true);
+        move_window(
+            c.notify_upstream,
+            x + notify_w + s(8),
+            y,
+            w - notify_w - s(8),
+            notify_h,
+            true,
+        );
+        y += notify_h;
+        for (hwnd, text) in [
             (c.auto_reboot, t.auto_reboot),
+            (c.auto_fair, t.auto_fair),
         ] {
             let h = self.measure_text_h(text, self.font, w - s(22)).max(s(24));
             move_window(hwnd, x, y, w, h, true);
@@ -2044,11 +2974,18 @@ impl App {
 
 impl App {
     fn footer_text(&self) -> String {
+        let t = self.t();
         format!(
             "Config: {}\nLog: {}\n{}",
             self.paths.config.display(),
             self.paths.log.display(),
-            self.t().footer_close
+            // Klien service: Keluar hanya menutup GUI, hotspot
+            // tetap jalan; legacy: Keluar menghentikan hotspot.
+            if self.remote {
+                t.footer_close_service
+            } else {
+                t.footer_close
+            }
         )
     }
 
@@ -2172,7 +3109,7 @@ impl App {
         // diperbarui -> sel yang sama ditulis ulang tanpa henti
         // -> stack overflow c00000fd, app tertutup sendiri
         // beberapa detik sesudah klien terhubung + traffic
-        // berubah (WER laptop uji 31 Des 06:24, ntdll). EN_CHANGE/
+        // berubah (WER laptop uji 06:24, ntdll). EN_CHANGE/
         // CBN_SELCHANGE sudah dijaga is_updating; refresh
         // bersarang sekarang ditolak di pintu yang sama.
         if is_updating() {
@@ -2379,7 +3316,7 @@ impl App {
         let decimal = match self.language { Language::Id => ',', Language::En => '.' };
         // Baris tabel: kolom nama/IP/upload/download/status lurus
         // masing-masing (ListView report-mode).
-        let mut client_rows: Vec<[String; 5]> = self
+        let mut client_rows: Vec<[String; 6]> = self
             .snapshot
             .clients
             .iter()
@@ -2396,11 +3333,27 @@ impl App {
                     },
                     format_bytes(client.upload_bytes, decimal),
                     format_bytes(client.download_bytes, decimal),
-                    match (client.blacklisted, client.paused) {
-                        (true, true) => "blacklist, pause".to_string(),
-                        (true, false) => "blacklist".to_string(),
-                        (false, true) => "pause".to_string(),
-                        (false, false) => String::new(),
+                    format_bytes(
+                        client.today_upload_bytes
+                            .saturating_add(client.today_download_bytes),
+                        decimal,
+                    ),
+                    {
+                        let mut parts: Vec<String> = Vec::new();
+                        if client.blacklisted {
+                            parts.push("blacklist".to_string());
+                        }
+                        if client.paused {
+                            parts.push("pause".to_string());
+                        }
+                        if let Some(window) = &client.night_schedule {
+                            parts.push(format!(
+                                "{} {window}{}",
+                                self.t().schedule_status,
+                                if client.schedule_active { "*" } else { "" }
+                            ));
+                        }
+                        parts.join(", ")
                     },
                 ]
             })
@@ -2408,6 +3361,7 @@ impl App {
         if client_rows.is_empty() {
             client_rows.push([
                 self.t().no_clients.to_string(),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -2474,10 +3428,126 @@ impl App {
         };
         set_text(c.pause_btn, pause_text);
         set_enabled(c.pause_btn, selected.is_some());
+        // Pilihan klien berubah -> editor jam malam memuat
+        // jadwal klien itu. Pilihan sama (refresh berkala)
+        // tidak menyentuh editor: ketikan user aman, dan
+        // target dari daftar jadwal (offline) tidak ditimpa.
+        let selected_mac = selected.map(|client| format_mac(client.mac));
+        if selected_mac != self.last_selected_client_mac {
+            self.last_selected_client_mac = selected_mac.clone();
+            if let Some(mac) = &selected_mac {
+                self.load_schedule_editor(mac);
+            }
+        }
+        // Label editor menunjukkan target (2 oktet terakhir
+        // MAC; MAC penuh ada di tabel/daftar).
+        let schedule_label = match &self.schedule_target {
+            Some(mac) => {
+                let short = mac.rsplit('-').take(2).collect::<Vec<_>>();
+                let short = short.into_iter().rev().collect::<Vec<_>>().join("-");
+                format!("{} {short}:", self.t().schedule_label.trim_end_matches(':'))
+            }
+            None => self.t().schedule_label.to_string(),
+        };
+        set_text_if_changed(
+            c.schedule_label,
+            &mut self.schedule_label_shown,
+            &schedule_label,
+        );
+        // Daftar jadwal: bangun ulang hanya bila label berubah
+        // (hostname bisa muncul belakangan), pilihan mengikuti
+        // target editor.
+        let labels = self.schedule_labels();
+        if labels != self.schedule_list_labels {
+            unsafe {
+                SendMessageW(c.schedule_list, CB_RESETCONTENT, None, None);
+                for label in &labels {
+                    let label_w = wide(label);
+                    SendMessageW(
+                        c.schedule_list,
+                        CB_ADDSTRING,
+                        None,
+                        Some(LPARAM(label_w.as_ptr() as isize)),
+                    );
+                }
+            }
+            self.schedule_list_labels = labels;
+        }
+        let desired_list_sel = self.schedule_target.as_ref().and_then(|target| {
+            self.night_schedules
+                .iter()
+                .position(|s| same_schedule_mac(&s.mac, target))
+        });
+        let current_list_sel =
+            unsafe { SendMessageW(c.schedule_list, CB_GETCURSEL, None, None).0 };
+        // Daftar kosong: item "(belum ada jadwal)" tetap
+        // terpilih supaya kotak tertutup tidak blank.
+        let desired_list_sel = if self.night_schedules.is_empty() {
+            0
+        } else {
+            desired_list_sel.map(|i| i as isize).unwrap_or(-1)
+        };
+        if current_list_sel != desired_list_sel {
+            unsafe {
+                SendMessageW(
+                    c.schedule_list,
+                    CB_SETCURSEL,
+                    Some(WPARAM(desired_list_sel as usize)),
+                    None,
+                );
+            }
+        }
+        // Editor hanya ditegakkan NAT Mode Router (pola
+        // bandwidth); daftar + Hapus tetap hidup di ICS supaya
+        // jadwal lama selalu bisa dibersihkan.
+        let schedule_editable = self.mode == Mode::Router
+            && self.schedule_target.is_some();
+        set_enabled(c.schedule_enabled, schedule_editable);
+        set_enabled(c.schedule_start, schedule_editable);
+        set_enabled(c.schedule_end, schedule_editable);
+        set_enabled(c.schedule_set, schedule_editable);
+        let target_has_schedule = self.schedule_target.as_ref().is_some_and(|target| {
+            self.night_schedules
+                .iter()
+                .any(|s| same_schedule_mac(&s.mac, target))
+        });
+        set_enabled(c.schedule_remove, target_has_schedule);
         set_checked(c.anti_sleep, self.anti_sleep);
         set_checked(c.wlan_ps, self.wlan_power_saving_off);
         set_checked(c.notify, self.notify_new_client);
+        set_checked(c.notify_upstream, self.notify_upstream);
         set_checked(c.auto_reboot, self.auto_reboot);
+        set_checked(c.auto_fair, self.bandwidth_auto_fair);
+        // Limit hanya ditegakkan NAT Mode Router; di Mode ICS
+        // kontrolnya mati supaya tidak menjanjikan limit palsu.
+        let bandwidth_enabled = self.mode == Mode::Router;
+        set_enabled(c.bandwidth_per_client, bandwidth_enabled);
+        set_enabled(c.bandwidth_total, bandwidth_enabled);
+        set_enabled(c.auto_fair, bandwidth_enabled);
+        // DNS forwarder hanya Mode Router; IP kustom hanya
+        // mode Custom. Pilihan combobox mengikuti dns_mode
+        // (selchange menyinkronkannya lebih dulu).
+        set_enabled(c.dns_mode, bandwidth_enabled);
+        set_enabled(
+            c.dns,
+            bandwidth_enabled && self.dns_mode == DnsMode::Custom,
+        );
+        let dns_desired_sel = DnsMode::ALL
+            .iter()
+            .position(|m| *m == self.dns_mode)
+            .unwrap_or(0) as isize;
+        let dns_current_sel =
+            unsafe { SendMessageW(c.dns_mode, CB_GETCURSEL, None, None).0 };
+        if dns_current_sel != dns_desired_sel {
+            unsafe {
+                SendMessageW(
+                    c.dns_mode,
+                    CB_SETCURSEL,
+                    Some(WPARAM(dns_desired_sel as usize)),
+                    None,
+                );
+            }
+        }
 
         // Status berubah = semua kontrol di bawahnya bergeser:
         // gambar ulang penuh supaya tidak ada sisa render lama
@@ -2512,8 +3582,22 @@ impl App {
         set_text(c.anti_sleep, t.anti_sleep);
         set_text(c.wlan_ps, t.wlan_power_saving_off);
         set_text(c.notify, t.notify_new_client);
+        set_text(c.notify_upstream, t.notify_upstream);
         set_text(c.auto_reboot, t.auto_reboot);
+        set_text(c.bandwidth_label, t.bandwidth_label);
+        set_text(c.bandwidth_per_client_unit, t.bandwidth_per_client);
+        set_text(c.bandwidth_total_unit, t.bandwidth_total);
+        set_text(c.auto_fair, t.auto_fair);
+        set_text(c.dns_label, t.dns_label);
+        set_text(c.dns_note, t.dns_note);
+        set_text(c.schedule_enabled, t.schedule_enabled);
+        set_text(c.schedule_set, t.schedule_set);
+        set_text(c.schedule_remove, t.schedule_remove);
+        set_text(c.schedule_list_label, t.schedule_list_label);
+        self.schedule_list_labels.clear();
+        self.schedule_label_shown.clear();
         set_text(c.qr_btn, t.qr_button);
+        set_text(c.history_btn, t.history_button);
         set_text(c.footer, &self.footer_text());
         set_client_columns(c.clients, &t);
         self.upstream_labels.clear();
@@ -2527,6 +3611,7 @@ impl App {
             &format!("{} \u{2014} {}", t.settings, WINDOW_TITLE),
         );
         drop(_guard);
+        self.fill_dns_mode_combo();
         self.layout();
         self.layout_settings();
         self.refresh_ui();
@@ -2548,6 +3633,17 @@ impl App {
                 if is_updating() {
                     return;
                 }
+                self.sync_form_from_controls();
+                self.refresh_ui();
+            }
+            (IDC_DNS_MODE, CBN_SELCHANGE) => {
+                if is_updating() {
+                    return;
+                }
+                // Belum disimpan/diterapkan: Simpan/Tutup yang
+                // menyimpan + menerapkan live (pola field
+                // jaringan lain), refresh hanya mengaktifkan/
+                // mematikan edit IP kustom.
                 self.sync_form_from_controls();
                 self.refresh_ui();
             }
@@ -2624,6 +3720,73 @@ impl App {
                 }
                 self.refresh_ui();
             }
+            (IDC_SCHEDULE_LIST, CBN_SELCHANGE) => {
+                if is_updating() {
+                    return;
+                }
+                // Entri daftar dipilih: editor menargetkan
+                // perangkat itu walau sedang offline.
+                let sel = unsafe {
+                    SendMessageW(self.controls.schedule_list, CB_GETCURSEL, None, None).0
+                };
+                if sel >= 0 {
+                    if let Some(entry) =
+                        self.night_schedules.get(sel as usize).cloned()
+                    {
+                        self.load_schedule_editor(&entry.mac);
+                    }
+                }
+                self.refresh_ui();
+            }
+            (IDC_SCHEDULE_SET, BN_CLICKED) => {
+                let Some(target) = self.schedule_target.clone() else {
+                    self.local_error =
+                        Some(self.t().schedule_pick_client.to_string());
+                    self.refresh_ui();
+                    return;
+                };
+                let start = parse_hhmm(&get_text(self.controls.schedule_start));
+                let end = parse_hhmm(&get_text(self.controls.schedule_end));
+                let (Some(start), Some(end)) = (start, end) else {
+                    self.local_error =
+                        Some(self.t().schedule_invalid.to_string());
+                    self.refresh_ui();
+                    return;
+                };
+                if start == end || parse_mac(&target).is_none() {
+                    self.local_error =
+                        Some(self.t().schedule_invalid.to_string());
+                    self.refresh_ui();
+                    return;
+                }
+                let backup = self.night_schedules.clone();
+                self.night_schedules
+                    .retain(|s| !same_schedule_mac(&s.mac, &target));
+                self.night_schedules.push(NightSchedule {
+                    mac: target,
+                    enabled: is_checked(self.controls.schedule_enabled),
+                    start: format_hhmm(start),
+                    end: format_hhmm(end),
+                });
+                self.night_schedules.sort_by(|a, b| a.mac.cmp(&b.mac));
+                self.persist_schedules(backup);
+                self.refresh_ui();
+            }
+            (IDC_SCHEDULE_REMOVE, BN_CLICKED) => {
+                if let Some(target) = self.schedule_target.clone() {
+                    let backup = self.night_schedules.clone();
+                    self.night_schedules
+                        .retain(|s| !same_schedule_mac(&s.mac, &target));
+                    if self.night_schedules.len() != backup.len() {
+                        self.persist_schedules(backup);
+                        // Editor kembali ke default belum aktif;
+                        // target tetap supaya Terapkan bisa
+                        // membuat jadwal baru untuk MAC yang sama.
+                        set_checked(self.controls.schedule_enabled, false);
+                    }
+                }
+                self.refresh_ui();
+            }
             (IDC_SETTINGS, BN_CLICKED) => {
                 self.layout_settings();
                 unsafe {
@@ -2634,7 +3797,17 @@ impl App {
             }
             (IDC_SETTINGS_CLOSE, BN_CLICKED) => {
                 self.sync_form_from_controls();
+                self.local_error = None;
                 self.save_config();
+                if self.local_error.is_some() {
+                    // Setting tidak valid: dialog tetap terbuka
+                    // supaya field yang salah bisa diperbaiki,
+                    // error tampil di jendela utama.
+                    self.refresh_ui();
+                    return;
+                }
+                self.apply_bandwidth_runtime();
+                self.apply_dns_runtime();
                 unsafe {
                     let _ = ShowWindow(self.settings_hwnd, SW_HIDE);
                 }
@@ -2644,6 +3817,7 @@ impl App {
                 self.sync_form_from_controls();
                 show_qr_window(self.hwnd, &self.ssid, &self.passphrase, self.t().qr_title, self.dpi);
             }
+            (IDC_HISTORY, BN_CLICKED) => self.show_usage_history(),
             (IDC_ANTI_SLEEP, BN_CLICKED) => {
                 self.anti_sleep = is_checked(self.controls.anti_sleep);
                 self.sync_form_from_controls();
@@ -2662,11 +3836,32 @@ impl App {
                 self.save_config();
                 self.refresh_ui();
             }
+            (IDC_NOTIFY_UPSTREAM, BN_CLICKED) => {
+                self.notify_upstream = is_checked(self.controls.notify_upstream);
+                self.sync_form_from_controls();
+                self.save_config();
+                // Berlaku ke episode berjalan juga, bukan
+                // menunggu Start berikutnya (pola auto_reboot).
+                let _ = self
+                    .cmd_tx
+                    .send(Command::SetNotifyUpstream(self.notify_upstream));
+                self.refresh_ui();
+            }
             (IDC_AUTO_REBOOT, BN_CLICKED) => {
                 self.auto_reboot = is_checked(self.controls.auto_reboot);
                 self.sync_form_from_controls();
                 self.save_config();
                 let _ = self.cmd_tx.send(Command::SetAutoReboot(self.auto_reboot));
+                self.refresh_ui();
+            }
+            (IDC_AUTO_FAIR, BN_CLICKED) => {
+                self.bandwidth_auto_fair = is_checked(self.controls.auto_fair);
+                self.sync_form_from_controls();
+                self.local_error = None;
+                self.save_config();
+                if self.local_error.is_none() {
+                    self.apply_bandwidth_runtime();
+                }
                 self.refresh_ui();
             }
             (IDC_SAVE, BN_CLICKED) => {
@@ -2675,6 +3870,10 @@ impl App {
                 self.save_config();
                 if self.local_error.is_none() {
                     self.local_info = Some(self.t().saved.to_string());
+                    // Edit kbps + mode DNS berlaku ke runtime
+                    // hidup juga, bukan menunggu Start berikutnya.
+                    self.apply_bandwidth_runtime();
+                    self.apply_dns_runtime();
                 }
                 self.refresh_ui();
             }
@@ -3007,6 +4206,39 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
             ));
         }
     }
+    // Mode GUI (fitur 6): klien service bila service terpasang
+    // (apa pun kata probe pipe) atau pipe dijawab service;
+    // pemilik runtime legacy hanya bila service benar-benar
+    // tidak ada. Probe memakai status (tidak menguras
+    // notifikasi), bukan snapshot. Token owner= ada di tengah
+    // baris pid/versi, parsingnya terpusat di
+    // `pipe_owner_from_status` (probe per-baris lama membaca
+    // service sehat sebagai GUI, 31 Des).
+    let pipe_owner = match crate::win::control::send_control(
+        ControlRequest::Status,
+        Duration::from_secs(5),
+    ) {
+        Ok(Some(response)) => Some(
+            crate::core::service_mode::pipe_owner_from_status(
+                response.ok,
+                &response.body,
+            ),
+        ),
+        _ => None,
+    };
+    let service_installed = crate::win::scm::service_installed();
+    let remote = crate::core::service_mode::gui_is_remote_client(
+        pipe_owner,
+        service_installed,
+    );
+    let _ = logger.log_at(
+        &local_timestamp(),
+        &format!(
+            "GUI mode {} (pipe_owner={pipe_owner:?}, \
+             service_installed={service_installed})",
+            if remote { "klien service" } else { "legacy pemilik runtime" }
+        ),
+    );
     // Lepas konsol: binary ini subsystem console supaya CLI tetap
     // punya stdout; mode GUI tidak boleh meninggalkan jendela
     // konsol, terutama dari autostart logon.
@@ -3043,17 +4275,21 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
     let mut app = Box::new(App::new(
         paths,
         autostart_flag,
+        remote,
         make_wake(hwnd_slot.clone()),
         tray_rx,
         hwnd_slot.clone(),
     ));
     app.tray = tray;
 
-    // Server pipe kontrol CLI: hanya instance pemenang mutex
-    // yang sampai sini, jadi pipe selalu milik pemilik runtime.
-    // Gagal membuat pipe (dimiliki proses lain) terlog jelas;
-    // GUI tetap jalan, CLI akan melaporkan tidak ada jawaban.
-    {
+    // Server pipe kontrol CLI: hanya GUI legacy pemilik
+    // runtime. GUI klien tidak membuat pipe; pipe milik
+    // service. Gagal membuat pipe = pemilik runtime lain
+    // sudah ada (service/GUI lain, mis. kode 231 di lapangan
+    // 31 Des): GUI legacy keluar fail-closed seperti host
+    // service, bukan lanjut dan membuat runtime kedua
+    // (DHCP/NAT dobel lewat Start/pemulihan orphan).
+    if !remote {
         let cmd_tx = app.cmd_tx.clone();
         let handler: Arc<dyn Fn(ControlRequest) -> ControlResponse + Send + Sync> =
             Arc::new(move |request| {
@@ -3079,10 +4315,22 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
                 );
             }
             Err(e) => {
-                let _ = logger.log_at(
-                    &local_timestamp(),
-                    &format!("pipe kontrol CLI GAGAL dibuat: {e}"),
+                let message = format!(
+                    "pipe kontrol sudah dimiliki pemilik runtime \
+                     lain, GUI legacy tidak dijalankan supaya \
+                     tidak ada runtime kedua: {e}"
                 );
+                let _ = logger.log_at(&local_timestamp(), &message);
+                show_error_message_box(
+                    WINDOW_TITLE,
+                    &format!(
+                        "{message}\n\nDetail di log: {}",
+                        logger.path().display()
+                    ),
+                );
+                // app (worker + tray) dilepas di sini; proses
+                // keluar, worker legacy ikut mati.
+                return Err(message);
             }
         }
     }

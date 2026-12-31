@@ -90,7 +90,7 @@ pub trait WlanHostedNetwork {
 /// termasuk terminating NUL dan berada di range 9-64 (passphrase
 /// 8-63 karakter + NUL). Mengirim `len(passphrase)` saja ditolak
 /// Windows dengan kode 87 (ERROR_INVALID_PARAMETER), fail reason 2
-/// — terbukti di lapangan laptop uji 30 Des 2026, passphrase 8 karakter
+/// — terbukti di lapangan 30 Des 2026, passphrase 8 karakter
 /// dikirim dwKeyLength=8 gagal 3x. Laporan RE lama yang menulis
 /// `dwKeyLength=len(key)` keliru di titik ini (lihat catatan
 /// koreksi di LAPORAN-PERILAKU.md). Crate `windows` menurunkan
@@ -995,7 +995,7 @@ mod tests {
     fn secondary_key_buffer_includes_terminating_nul() {
         // dwKeyLength passphrase wajib termasuk NUL (range 9-64):
         // passphrase minimum 8 karakter -> buffer 9 byte, bukan 8
-        // (yang ditolak Windows kode 87 di lapangan laptop uji).
+        // (yang ditolak Windows kode 87 di lapangan).
         let buffer = secondary_key_buffer("12345678");
         assert_eq!(buffer.len(), 9);
         assert_eq!(&buffer[..8], b"12345678");
