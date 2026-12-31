@@ -1,173 +1,176 @@
 # Changelog
 
-Semua perubahan penting dicatat di sini. Format mengikuti
-[Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
-[Semantic Versioning](https://semver.org/lang/id/).
+All notable changes are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
 
 ## [0.3.0] - 2026-12-31
 
-- Mode Router kini server DHCP tunggal: Start mematikan sharing ICS
-  Windows yang konflik dan menghentikan allocator SharedAccess basi
-  yang tetap menjawab di 192.168.137.1 (klien bisa nyasar ke 137.x).
-  Klien subnet asing tampil di tabel dan dipaksa renew
-  (DHCP FORCERENEW) kembali ke pool hotspot.
-- Pengerasan keamanan portal: probe halaman login murah tiap 60
-  detik, halaman status berkode diambil maks tiap 10 menit,
-  redirect/POST terkunci origin config, host portal di-pin ke
-  gateway/DNS upstream (localhost/link-local diblokir), DACL pipe
-  hanya SYSTEM+Administrators, validasi portal di service, login
-  otomatis DPAPI fail-closed bila ACL folder data gagal dikunci, GUI
-  tidak pernah memprefill kode voucher, login otomatis berhenti
-  sesudah 10 kegagalan, kode voucher tidak pernah masuk log.
+- Router Mode is now the sole DHCP server: Start turns off conflicting
+  Windows ICS sharing and stops the stale SharedAccess allocator that
+  kept answering on 192.168.137.1 (clients could stray onto 137.x).
+  Clients on a foreign subnet show in the table and are force-renewed
+  (DHCP FORCERENEW) back into the hotspot pool.
+- Portal security hardening: a cheap login-page probe every 60
+  seconds, the code-bearing status page fetched at most every 10
+  minutes, redirects/POST locked to the configured origin, the portal
+  host pinned to the upstream gateway/DNS (localhost/link-local
+  blocked), pipe DACL restricted to SYSTEM+Administrators, portal
+  validation in the service, DPAPI auto-login fail-closed when the
+  data-folder ACL cannot be locked, the GUI never prefills the voucher
+  code, auto-login stops after 10 failures, and the voucher code never
+  enters the log.
 
 ## [0.2.5] - 2026-12-31
 
-### Diubah
+### Changed
 
-- Ambang reboot otomatis watchdog upstream turun dari
-  ~10 menit menjadi total ~3 menit putus (deklarasi
-  ~90 detik + 3 cek 30 detik + hitung mundur shutdown
-  30 detik). Cooldown anti-loop 6 jam tidak berubah.
+- The upstream watchdog auto-reboot threshold drops from
+  ~10 minutes to ~3 minutes total outage (declaration
+  ~90 seconds + 3 checks at 30 seconds + a 30-second
+  shutdown countdown). The 6-hour anti-loop cooldown is unchanged.
 
 ## [0.2.4] - 2026-12-31
 
-### Diubah
+### Changed
 
-- Input tanggal Dari/Sampai rentang Custom dialog Riwayat
-  memakai DateTimePicker Windows (pop-up kalender), bukan
-  ketikan manual. Default seminggu terakhir, pilihan user
-  dipertahankan selama dialog hidup.
+- The From/To date inputs of the Custom range in the History dialog
+  now use the Windows DateTimePicker (calendar pop-up) instead of
+  manual typing. Defaults to the last week, and the user's selection
+  is kept while the dialog is open.
 
 ## [0.2.3] - 2026-12-31
 
-### Diubah
+### Changed
 
-- Field URL status/login portal voucher tidak lagi punya nilai
-  default; keduanya kosong dan diisi sendiri di Pengaturan.
-  Config lama yang sudah terisi tidak diubah. Pantau aktif
-  tanpa URL ditolak saat Simpan dengan pesan wajib isi.
-- Dialog Riwayat pemakaian jadi dua tabel (per perangkat
-  dan per hari: Upload/Download/Total rata kanan, MAC kolom
-  sendiri), menggantikan MessageBox teks yang membungkus acak.
-- Rentang dialog Riwayat Hari/Minggu/Bulan/Custom tanggal
-  Dari/Sampai, bisa melihat hari kemarin-kemarin.
-- Device yang MAC acaknya berubah digabung berdasarkan nama
-  (hostname) di riwayat dan kolom Hari ini, tampil satu baris
-  per device dengan penanda jumlah MAC.
-- Retensi riwayat pemakaian 90 hari menjadi maksimal 1 tahun
-  (365 hari).
+- The voucher portal status/login URL fields no longer have default
+  values; both start empty and are filled in Settings. Existing
+  configs that already have them set are untouched. Monitoring
+  enabled without URLs is rejected on Save with a required-field
+  message.
+- The usage History dialog is now two tables (per device
+  and per day: right-aligned Upload/Download/Total, MAC in its own
+  column), replacing the randomly wrapping text MessageBox.
+- History dialog ranges Day/Week/Month/Custom with From/To dates,
+  so previous days can be viewed.
+- Devices whose random MAC changes are merged by name
+  (hostname) in the history and the Today column, shown as one row
+  per device with a MAC-count marker.
+- Usage history retention goes from 90 days to a maximum of 1 year
+  (365 days).
 
 ## [0.2.2] - 2026-12-31
 
-### Ditambahkan
+### Added
 
-- Sisa waktu voucher di baris status utama GUI: parser portal
-  membaca `SisaWaktu` / session-time-left dari halaman status
-  MikroTik (bukan uptime `Connected`), format hari/jam/menit
-  ID/EN, dihitung mundur lokal antar cek portal 60 detik.
-  Status CLI ikut menampilkan `sisa_voucher`.
+- Remaining voucher time on the main GUI status line: the portal
+  parser reads `SisaWaktu` / session-time-left from the MikroTik
+  status page (not the `Connected` uptime), formatted as
+  days/hours/minutes in ID/EN, counted down locally between the
+  60-second portal checks. CLI status also shows `sisa_voucher`.
 
 ## [0.2.1] - 2026-12-31
 
-### Ditambahkan
+### Added
 
-- Pantau portal voucher MikroTik dari service tiap 60 detik:
-  field kode voucher + URL cek status + URL login di
-  Pengaturan, toggle Pantau dan Login
-  otomatis terpisah. Logout terdeteksi dari halaman status
-  ("Hi, <kode>" = sesi aktif), notifikasi tray + log tersamar,
-  login otomatis POST MikroTik CHAP MD5 bila challenge ada
-  (username = password = kode voucher), verifikasi ulang ke
-  halaman status, retry backoff 60-300 detik. Kode voucher
-  tersimpan terenkripsi DPAPI machine scope, tidak pernah
-  plaintext di config/log.
-- Normalisasi TTL paket NAT keluar ke 128 (nilai bawaan host
-  Windows), opsi Pengaturan bawaan nyala, Mode Router, berlaku
-  live tanpa restart.
+- MikroTik voucher portal monitoring from the service every 60
+  seconds: voucher code + status-check URL + login URL fields in
+  Settings, with separate Monitor and Auto-login toggles. Logout is
+  detected from the status page ("Hi, <code>" = active session),
+  with tray notification + masked log, automatic MikroTik POST login
+  with CHAP MD5 when a challenge is present
+  (username = password = voucher code), re-verification against the
+  status page, and retry backoff of 60-300 seconds. The voucher code
+  is stored encrypted with DPAPI machine scope, never plaintext in
+  config/log.
+- Normalization of outbound NAT packet TTL to 128 (the Windows host
+  default), a Settings option on by default, Router Mode, applied
+  live without a restart.
 
 ## [0.2.0] - 2026-12-31
 
-### Ditambahkan
+### Added
 
-- Service Windows terpisah pemilik runtime: `service install`
-  memasang service start-otomatis (LocalSystem), memigrasi
-  config/state/log/riwayat ke `%ProgramData%\HotspotRepeater\`
-  (ACL SYSTEM + Administrators). GUI/CLI jadi klien named pipe;
-  menutup/crash GUI tidak memutus hotspot, dan
-  `update <exe-baru>` menukar exe dengan jeda minim selagi radio
-  tetap broadcast.
-- Limit bandwidth per klien (token bucket, kbps per arah, bawaan
-  mati) dan Auto-Fair membagi anggaran total rata ke klien aktif
-  10 detik terakhir; berlaku live dari Pengaturan.
-- Jadwal jam malam per perangkat: pause NAT terjadwal per MAC
-  (default 22:00–06:00, melewati tengah malam), lease DHCP utuh.
-- Mode DNS Upstream/Adblock (AdGuard)/Family (Cloudflare for
-  Families 1.1.1.3)/Custom; mode terfilter tidak di-race melawan
-  DNS upstream/voucher.
-- Riwayat pemakaian harian per perangkat di SQLite (`usage.db`,
-  retensi 90 hari), kolom Hari ini + riwayat 7 hari, backup config
-  5 generasi berputar.
-- Notifikasi tray upstream putus/pulih (sekali per transisi,
-  debounce flap) dan pemberitahuan eskalasi reboot watchdog.
+- A separate Windows service owning the runtime: `service install`
+  installs an auto-start service (LocalSystem) and migrates
+  config/state/log/history to `%ProgramData%\HotspotRepeater\`
+  (ACL SYSTEM + Administrators). GUI/CLI become named-pipe clients;
+  closing/crashing the GUI does not cut the hotspot, and
+  `update <new-exe>` swaps the exe with minimal downtime while the
+  radio keeps broadcasting.
+- Per-client bandwidth limits (token bucket, kbps per direction, off
+  by default) and Auto-Fair splitting the total budget evenly across
+  clients active in the last 10 seconds; applied live from Settings.
+- Per-device night schedule: scheduled NAT pause per MAC
+  (default 22:00–06:00, crossing midnight), DHCP lease intact.
+- DNS modes Upstream/Adblock (AdGuard)/Family (Cloudflare for
+  Families 1.1.1.3)/Custom; filtered modes are not raced against the
+  upstream/voucher DNS.
+- Daily per-device usage history in SQLite (`usage.db`,
+  90-day retention), a Today column + 7-day history, and 5 rotating
+  config backup generations.
+- Tray notifications for upstream loss/recovery (once per transition,
+  flap debounce) and watchdog reboot-escalation notices.
 
 ## [0.1.2] - 2026-12-31
 
-### Diperbaiki
+### Fixed
 
-- Klien dapat internet di koneksi pertama: DHCP NAK untuk lease basi
-  dari jaringan lain (klien DISCOVER ulang di koneksi yang sama),
-  INFORM/RELEASE/DECLINE ditangani benar, pool penuh tidak memberi IP
-  duplikat.
-- DNS forwarder me-race DNS upstream WiFi melawan fallback publik
-  1.1.1.1/8.8.8.8 dan mendukung TCP DNS, supaya captive check pertama
-  tidak timeout di belakang portal voucher.
-- Crash stack overflow saat tabel klien ter-update (refresh ListView
-  bersarang) diperbaiki dengan guard refresh.
+- Clients get internet on the first connection: DHCP NAK for stale
+  leases from other networks (the client re-DISCOVERs on the same
+  connection), INFORM/RELEASE/DECLINE handled correctly, and a full
+  pool never hands out duplicate IPs.
+- The DNS forwarder races the upstream WiFi DNS against the public
+  1.1.1.1/8.8.8.8 fallbacks and supports TCP DNS, so the first captive
+  check does not time out behind the voucher portal.
+- Stack-overflow crash when the client table updated (nested ListView
+  refresh) fixed with a refresh guard.
 
 ## [0.1.1] - 2026-12-31
 
-### Ditambahkan
+### Added
 
-- Watchdog upstream: probe gateway/DNS, reconnect profil WiFi yang
-  sama tanpa menyentuh sesi voucher, NAT diperbarui bila IP upstream
-  berubah, reboot otomatis anti-loop sebagai jalan terakhir.
-- Pemulihan otomatis radio yatim / runtime mati (Stop+Start bersih),
-  Start/Stop terkunci selama pemulihan.
-- CLI kontrol named pipe ke GUI: `start`, `stop`, `restart`,
+- Upstream watchdog: gateway/DNS probing, reconnecting the same WiFi
+  profile without touching the voucher session, NAT updated when the
+  upstream IP changes, and anti-loop auto-reboot as a last resort.
+- Automatic recovery of an orphaned radio / dead runtime (clean
+  Stop+Start), with Start/Stop locked during recovery.
+- Named-pipe control CLI to the GUI: `start`, `stop`, `restart`,
   `status`, `quit`.
-- Manifest `requireAdministrator` tertanam di exe.
-- DHCP retry saat gateway belum siap dan single-instance
-  Global/Local fail-closed.
-- Spawn perintah eksternal tanpa jendela terminal; Keluar dari tray
-  memastikan radio benar-benar mati.
+- `requireAdministrator` manifest embedded in the exe.
+- DHCP retry while the gateway is not ready yet, and fail-closed
+  Global/Local single-instance.
+- External commands spawned without a terminal window; tray Quit
+  makes sure the radio really turns off.
 
 ## [0.1.0] - 2026-12-31
 
-Rilis pertama.
+First release.
 
-### Ditambahkan
+### Added
 
-- Mode Router NAT sebagai mode utama: IP statis gateway
-  (default `192.168.50.1/24`), server DHCP sendiri, forwarder DNS, dan
-  NAT IPv4 user-space lewat WinDivert.
-- Mode ICS (Internet Connection Sharing) sebagai fallback manual.
-- GUI native Win32 (tanpa OpenGL) dengan tray, autostart Task Scheduler,
-  dan halaman Pengaturan terpisah dari halaman utama.
-- Tabel klien: nama perangkat (DHCP hostname), IP, upload, download,
-  dan status per klien.
-- Blacklist dan pause/resume internet per klien berdasarkan MAC.
-- QR code WiFi untuk gabung tanpa mengetik password.
-- Bahasa antarmuka Indonesia dan English, berlaku tanpa restart.
-- Setting gateway, pool DHCP, lease, dan DNS yang dibagikan.
-- Anti-sleep selama hotspot aktif, opsi mematikan WLAN power saving,
-  dan notifikasi tray saat klien baru terhubung.
-- CLI untuk diagnosis: `start`, `stop`, `status`, `clients`,
+- Router NAT Mode as the main mode: static gateway IP
+  (default `192.168.50.1/24`), its own DHCP server, DNS forwarder,
+  and user-space IPv4 NAT via WinDivert.
+- ICS (Internet Connection Sharing) Mode as a manual fallback.
+- Native Win32 GUI (no OpenGL) with tray, Task Scheduler autostart,
+  and a Settings page separate from the main page.
+- Client table: device name (DHCP hostname), IP, upload, download,
+  and per-client status.
+- Blacklist and per-client internet pause/resume by MAC.
+- WiFi QR code to join without typing the password.
+- Indonesian and English interface languages, applied without a
+  restart.
+- Gateway, DHCP pool, lease, and shared DNS settings.
+- Anti-sleep while the hotspot is active, an option to disable WLAN
+  power saving, and a tray notification when a new client connects.
+- CLI for diagnostics: `start`, `stop`, `status`, `clients`,
   `autostart on|off|status`.
-- Log berotasi 1 MB dengan tahap dan kode error Windows.
+- 1 MB rotating log with stages and Windows error codes.
 
-### Diketahui
+### Known
 
-- Password hotspot tersimpan plaintext di `config.json` (lihat README,
-  bagian Keamanan).
-- IPv4 saja; belum ada IPv6, UPnP, limit bandwidth, captive portal,
-  atau log URL.
+- The hotspot password is stored plaintext in `config.json` (see the
+  README, Security section).
+- IPv4 only; no IPv6, UPnP, bandwidth limits, captive portal,
+  or URL logging yet.
