@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.6.0-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.6.1-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -112,8 +112,9 @@ old hardware with old GPU drivers.
   remaining shown on the main status line. Portal requests are pinned
   to the upstream gateway/DNS addresses and redirects/POST stay on
   the configured origin. The voucher code is stored DPAPI-encrypted
-  (machine scope), never plaintext, never prefilled into the GUI, and
-  never logged; if the data-folder ACL cannot be locked, auto login
+  (machine scope), never plaintext and never logged. Settings shows
+  one asterisk per stored-code character; editing replaces the code,
+  and clearing the field after editing deletes it on Save. if the data-folder ACL cannot be locked, auto login
   fails closed.
 - **Upstream watchdog** — probes the gateway/DNS every 30 s, declares
   an outage after ~90 s, reconnects the same saved WiFi profile (never

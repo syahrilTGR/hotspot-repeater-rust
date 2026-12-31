@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.6.0-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.6.1-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -115,7 +115,9 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   voucher di baris status utama. Request portal di-pin ke alamat
   gateway/DNS upstream dan redirect/POST terkunci satu origin. Kode
   voucher disimpan terenkripsi DPAPI (machine scope), tidak pernah
-  plaintext, tidak diprefill ke GUI, dan tidak pernah masuk log; bila
+  plaintext dan tidak pernah masuk log. Pengaturan menampilkan satu
+  bintang per karakter kode tersimpan; edit mengganti kode, dan
+  mengosongkan field sesudah diubah menghapusnya saat Simpan. Bila
   ACL folder data gagal dikunci, login otomatis fail-closed.
 - **Watchdog upstream** — probe gateway/DNS tiap 30 detik, putus
   dinyatakan sesudah ~90 detik, reconnect profil WiFi tersimpan yang

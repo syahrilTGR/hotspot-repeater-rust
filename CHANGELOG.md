@@ -4,6 +4,15 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-31
+
+### Changed
+
+- The Settings voucher-code field now shows one asterisk per
+  character of the stored code instead of starting blank. Leaving
+  the asterisks untouched keeps the stored code, editing replaces
+  it, and clearing the field after editing deletes it on Save.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

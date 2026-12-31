@@ -44,6 +44,75 @@ pub fn mask_code(code: &str) -> String {
     }
 }
 
+/// Bintang field Pengaturan untuk kode tersimpan: jumlahnya
+/// sama dengan jumlah karakter kode, isinya tidak tampil.
+pub fn voucher_code_mask(code_len: usize) -> String {
+    "*".repeat(code_len)
+}
+
+/// Tafsirkan isi field kode voucher yang awalnya berisi
+/// bintang mask kode tersimpan.
+///
+/// `None` = mask tidak disentuh, kode tersimpan dipertahankan.
+/// `Some("")` = user sengaja mengosongkan/menghapus mask,
+/// kode tersimpan dihapus saat Simpan. `Some(kode)` = kode
+/// pengganti. Ketikan pertama pada mask adalah awal kode baru,
+/// bukan tambahan pada kode lama yang tidak diketahui user:
+/// teks yang disisipkan di antara/sesudah bintang diekstrak,
+/// sedangkan penggantian seluruh mask dipakai apa adanya.
+pub fn voucher_field_replacement(
+    current: &str,
+    mask: &str,
+) -> Option<String> {
+    if current == mask {
+        return None;
+    }
+    if mask.is_empty() {
+        return Some(current.to_string());
+    }
+    if current.is_empty() {
+        return Some(String::new());
+    }
+    let current_chars: Vec<char> = current.chars().collect();
+    let mask_len = mask.chars().count();
+    // Menghapus sebagian bintang saja tidak bisa berarti
+    // mengedit sebagian kode lama (isinya tidak tampil):
+    // itu pengosongan yang disengaja.
+    if current_chars.iter().all(|c| *c == '*') {
+        return if current_chars.len() < mask_len {
+            Some(String::new())
+        } else {
+            // Bintang tambahan yang diketik user adalah kode
+            // pengganti yang memang berisi bintang.
+            Some("*".repeat(current_chars.len() - mask_len))
+        };
+    }
+    // Sisa bintang mask di awal/akhir menandai sisipan atau
+    // penggantian sebagian mask; ambil teks barunya saja.
+    // Tanpa sisa bintang yang berarti, seluruh isi field
+    // adalah kode pengganti (mis. select-all lalu ketik).
+    let prefix = current_chars
+        .iter()
+        .take_while(|c| **c == '*')
+        .count()
+        .min(mask_len);
+    let suffix = current_chars
+        .iter()
+        .rev()
+        .take_while(|c| **c == '*')
+        .count()
+        .min(mask_len)
+        .min(current_chars.len().saturating_sub(prefix));
+    if prefix + suffix >= 2 || prefix == mask_len || suffix == mask_len {
+        let inserted: String = current_chars
+            [prefix..current_chars.len() - suffix]
+            .iter()
+            .collect();
+        return Some(inserted);
+    }
+    Some(current.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortalStatus {
     /// Sesi aktif. Username dari sapaan "Hi, <kode>" halaman
@@ -822,6 +891,56 @@ mod tests {
         assert_eq!(mask_code("abcd"), "***");
         assert_eq!(mask_code("abcdef"), "***");
         assert!(!mask_code("rahasia123").contains("rahasia"));
+    }
+
+    #[test]
+    fn voucher_field_mask_stars_match_code_length() {
+        assert_eq!(voucher_code_mask(0), "");
+        assert_eq!(voucher_code_mask(9), "*********");
+    }
+
+    #[test]
+    fn voucher_field_untouched_mask_keeps_stored_code() {
+        // Bintang utuh = tidak diubah, bukan kode baru dan
+        // bukan penghapusan.
+        assert_eq!(voucher_field_replacement("*********", "*********"), None);
+        assert_eq!(voucher_field_replacement("", ""), None);
+    }
+
+    #[test]
+    fn voucher_field_edit_replaces_and_clear_deletes() {
+        let mask = "*********";
+        // Select-all lalu ketik kode baru.
+        assert_eq!(
+            voucher_field_replacement("kodebaru1", mask),
+            Some("kodebaru1".into())
+        );
+        // Ketikan pertama sesudah/di tengah mask memulai kode
+        // baru; bintang mask tidak ikut tersimpan.
+        assert_eq!(
+            voucher_field_replacement("*********x", mask),
+            Some("x".into())
+        );
+        assert_eq!(
+            voucher_field_replacement("****x*****", mask),
+            Some("x".into())
+        );
+        assert_eq!(
+            voucher_field_replacement("abc******", mask),
+            Some("abc".into())
+        );
+        // Kosongkan / hapus sebagian bintang = hapus kode
+        // tersimpan saat Simpan.
+        assert_eq!(voucher_field_replacement("", mask), Some(String::new()));
+        assert_eq!(
+            voucher_field_replacement("********", mask),
+            Some(String::new())
+        );
+        // Tanpa kode tersimpan, ketikan adalah kode baru.
+        assert_eq!(
+            voucher_field_replacement("kodebaru1", ""),
+            Some("kodebaru1".into())
+        );
     }
 
     #[test]

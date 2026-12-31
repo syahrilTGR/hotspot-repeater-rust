@@ -22,6 +22,7 @@ use crate::core::schedule::{
     DEFAULT_NIGHT_START,
 };
 use crate::core::i18n::{strings, Strings};
+use crate::core::portal::{voucher_code_mask, voucher_field_replacement};
 use crate::core::queuetree::QueueTree;
 use crate::core::ytlimit::YoutubeLimit;
 use crate::core::state::{
@@ -31,8 +32,8 @@ use crate::service::{Service, Snapshot};
 use crate::core::usage::{LocalDate, UsageStore};
 use crate::core::watchdog::UpstreamNotification;
 use crate::win::{
-    acquire_single_instance_retry, encrypt_voucher_code,
-    focus_existing_window, is_admin, local_date,
+    acquire_single_instance_retry, decrypt_voucher_code,
+    encrypt_voucher_code, focus_existing_window, is_admin, local_date,
     local_timestamp, restart_as_admin_with_extra_arg, show_error_message_box,
     spawn_tray, TrayEvent, TrayHandle,
 };
@@ -108,6 +109,8 @@ const TIMER_ID: usize = 1;
 const SS_NOPREFIX: u32 = 0x0000_0080;
 const SS_ETCHEDHORZ: u32 = 0x0000_0010;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_SETSEL: u32 = 0x00B1;
+const EN_SETFOCUS: u32 = 0x0100;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
@@ -1054,11 +1057,19 @@ struct App {
     /// Pantau + login otomatis portal voucher MikroTik.
     portal_monitor_enabled: bool,
     portal_auto_login_enabled: bool,
-    /// Ketikan kode voucher BARU di field Pengaturan.
-    /// Kode tersimpan TIDAK pernah dibuka/diprefill ke GUI
-    /// (plaintext tidak hidup di proses GUI); field kosong
-    /// saat Simpan = blob tersimpan dipertahankan.
+    /// Isi field kode voucher Pengaturan. Belum diubah =
+    /// bintang sejumlah karakter kode tersimpan
+    /// (`voucher_code_mask`); sudah diubah = kode pengganti,
+    /// atau kosong bila user sengaja mengosongkannya.
     voucher_code: String,
+    /// Bintang mask kode tersimpan saat field terakhir
+    /// dimuat/disimpan. Pembanding untuk membedakan mask
+    /// utuh (pertahankan blob) dari edit/pengosongan.
+    voucher_code_mask: String,
+    /// Field sudah diubah user sejak mask dimuat. Hanya
+    /// keadaan ini yang boleh mengganti/menghapus blob
+    /// tersimpan saat Simpan.
+    voucher_code_dirty: bool,
     voucher_code_dpapi: String,
     portal_status_url: String,
     portal_login_url: String,
@@ -1197,9 +1208,24 @@ impl App {
             String::new()
         };
         let dns_applied = (dns_mode, cfg.router_net_for_runtime().dns);
-        // Kode voucher tersimpan tidak dibuka di GUI sama
-        // sekali: field mulai kosong, kosong = tetap.
-        let voucher_code = String::new();
+        // Field kode voucher menampilkan bintang sejumlah
+        // karakter kode tersimpan. Plaintext hanya dibuka
+        // sesaat untuk menghitung panjangnya, lalu dibuang;
+        // yang hidup di GUI hanya mask-nya. Blob yang gagal
+        // dibuka = mask kosong tetapi tidak dirty, jadi
+        // Simpan tanpa edit tidak menghapus blob itu.
+        let voucher_code_mask = if cfg.voucher_code_dpapi.trim().is_empty() {
+            String::new()
+        } else {
+            decrypt_voucher_code(&cfg.voucher_code_dpapi)
+                .map(|mut code| {
+                    let mask = voucher_code_mask(code.chars().count());
+                    code.clear();
+                    mask
+                })
+                .unwrap_or_default()
+        };
+        let voucher_code = voucher_code_mask.clone();
         Self {
             // Service memiliki auto-start boot; GUI klien yang
             // dibuka task logon tidak menyalakan hotspot sendiri
@@ -1228,6 +1254,8 @@ impl App {
             portal_monitor_enabled: cfg.portal_monitor_enabled,
             portal_auto_login_enabled: cfg.portal_auto_login_enabled,
             voucher_code,
+            voucher_code_mask,
+            voucher_code_dirty: false,
             voucher_code_dpapi: cfg.voucher_code_dpapi,
             portal_status_url: cfg.portal_status_url,
             portal_login_url: cfg.portal_login_url,
@@ -1730,25 +1758,47 @@ impl App {
             self.local_error = Some(format!("Setting jaringan tidak valid: {e}"));
             return;
         }
-        // Kode voucher baru diketik: enkripsi DPAPI dulu,
-        // plaintext tidak pernah masuk config.json. Field
-        // kosong = blob tersimpan dipertahankan (kode lama
-        // tidak pernah diprefill untuk dibandingkan). Gagal
-        // enkripsi = save batal terlihat, bukan plaintext.
-        if !self.voucher_code.trim().is_empty() {
-            match encrypt_voucher_code(&self.voucher_code) {
-                Ok(blob) => {
-                    self.voucher_code_dpapi = blob;
-                    self.voucher_code.clear();
-                    if self.controls_created {
-                        set_text(self.controls.portal_code, "");
-                    }
+        // Kode voucher hanya diganti/dihapus bila field
+        // memang diubah user. Mask bintang utuh = blob
+        // tersimpan dipertahankan. Edit = kode pengganti
+        // dienkripsi DPAPI (plaintext tidak pernah masuk
+        // config.json), lalu field kembali jadi bintang
+        // sejumlah karakter kode baru. Dikosongkan sesudah
+        // diubah = blob dihapus. Gagal enkripsi = save
+        // batal terlihat, bukan plaintext.
+        if self.voucher_code_dirty {
+            if self.voucher_code.trim().is_empty() {
+                self.voucher_code_dpapi.clear();
+                self.voucher_code_mask.clear();
+                self.voucher_code.clear();
+                self.voucher_code_dirty = false;
+                if self.controls_created {
+                    let _guard = UpdateGuard::new();
+                    set_text(self.controls.portal_code, "");
                 }
-                Err(e) => {
-                    self.local_error = Some(format!(
-                        "Kode voucher gagal dienkripsi DPAPI: {e}"
-                    ));
-                    return;
+            } else {
+                match encrypt_voucher_code(&self.voucher_code) {
+                    Ok(blob) => {
+                        self.voucher_code_dpapi = blob;
+                        self.voucher_code_mask = voucher_code_mask(
+                            self.voucher_code.trim().chars().count(),
+                        );
+                        self.voucher_code = self.voucher_code_mask.clone();
+                        self.voucher_code_dirty = false;
+                        if self.controls_created {
+                            let _guard = UpdateGuard::new();
+                            set_text(
+                                self.controls.portal_code,
+                                &self.voucher_code_mask.clone(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.local_error = Some(format!(
+                            "Kode voucher gagal dienkripsi DPAPI: {e}"
+                        ));
+                        return;
+                    }
                 }
             }
         }
@@ -1826,7 +1876,40 @@ impl App {
             is_checked(self.controls.portal_monitor);
         self.portal_auto_login_enabled =
             is_checked(self.controls.portal_auto_login);
-        self.voucher_code = get_text(self.controls.portal_code);
+        // Field kode voucher: mask utuh tidak disentuh.
+        // Edit pertama menandai dirty dan menafsirkan
+        // ketikan sebagai kode pengganti (bintang mask
+        // tidak ikut); sesudah dirty isi field adalah
+        // ketikan user apa adanya, termasuk kosong =
+        // hapus kode tersimpan saat Simpan.
+        let portal_code_text = get_text(self.controls.portal_code);
+        if self.voucher_code_dirty {
+            self.voucher_code = portal_code_text;
+        } else if let Some(replacement) = voucher_field_replacement(
+            &portal_code_text,
+            &self.voucher_code_mask,
+        ) {
+            self.voucher_code_dirty = true;
+            if replacement != portal_code_text {
+                let _guard = UpdateGuard::new();
+                set_text(self.controls.portal_code, &replacement);
+                // Kursor ke akhir kode baru supaya ketikan
+                // berikutnya melanjutkan, bukan menyisip di
+                // depan sesudah field dinormalkan.
+                let end = replacement.encode_utf16().count();
+                unsafe {
+                    SendMessageW(
+                        self.controls.portal_code,
+                        EM_SETSEL,
+                        Some(WPARAM(end)),
+                        Some(LPARAM(end as isize)),
+                    );
+                }
+            }
+            self.voucher_code = replacement;
+        } else {
+            self.voucher_code = self.voucher_code_mask.clone();
+        }
         self.portal_status_url =
             get_text(self.controls.portal_status_url).trim().to_string();
         self.portal_login_url =
@@ -4568,6 +4651,30 @@ impl App {
                 }
                 self.sync_form_from_controls();
                 self.refresh_ui();
+            }
+            (IDC_PORTAL_CODE, EN_SETFOCUS) => {
+                // Mask bintang terpilih seluruhnya saat field
+                // difokuskan: ketik = ganti kode, hapus =
+                // kosongkan. Tanpa edit, mask utuh tetap
+                // mempertahankan kode tersimpan.
+                if !self.voucher_code_dirty
+                    && !self.voucher_code_mask.is_empty()
+                {
+                    unsafe {
+                        SendMessageW(
+                            self.controls.portal_code,
+                            EM_SETSEL,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(-1)),
+                        );
+                    }
+                }
+            }
+            (IDC_PORTAL_CODE, EN_CHANGE) => {
+                if is_updating() {
+                    return;
+                }
+                self.sync_form_from_controls();
             }
             (IDC_UPSTREAM, CBN_SELCHANGE) => {
                 if is_updating() {
