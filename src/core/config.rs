@@ -237,7 +237,7 @@ pub struct Config {
     pub bandwidth_total_kbps: u32,
     /// Bagi bandwidth total rata ke klien aktif secara dinamis.
     pub bandwidth_auto_fair: bool,
-    /// Queue tree HTB kelas trafik (call/browsing/YouTube/
+    /// Queue tree HTB kelas trafik (call/game/browsing/YouTube/
     /// unduhan) berbagi total per arah. Config lama tanpa
     /// field ini = mati, perilaku lama tidak berubah.
     #[serde(default)]
@@ -429,7 +429,19 @@ impl Config {
             }
             Err(e) => return Err(ConfigError::Io(e)),
         };
-        Ok(serde_json::from_str(&text)?)
+        let mut cfg: Config = serde_json::from_str(&text)?;
+        // Config lama sebelum kelas game queue tree: field
+        // game_share_pct belum ada, seimbangkan share ke
+        // default baru (enabled/total tetap, queue tetap
+        // nyala bila sebelumnya nyala).
+        let legacy_queue = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("queue_tree").cloned())
+            .is_some_and(|q| q.get("game_share_pct").is_none());
+        if legacy_queue {
+            cfg.queue_tree.migrate_legacy_shares();
+        }
+        Ok(cfg)
     }
 
     /// Simpan config: backup berputar dulu (lihat

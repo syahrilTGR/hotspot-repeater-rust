@@ -436,7 +436,7 @@ pub enum NatOutcome { Translated, NoMap, Drop, RateLimited }
 #[derive(Clone,Copy)]
 struct TokenBucket { tokens: f64, last: Instant }
 
-pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant>, ttl_normalize: bool, queue_up: QueueTreeLimiter, queue_down: QueueTreeLimiter, flow_class: HashMap<Key,TrafficClass>, flow_down_bytes: HashMap<Key,u64> }
+pub struct Nat { out:HashMap<Key,u16>, back:HashMap<(u8,u16),Key>, next:u16, traffic:HashMap<Ipv4Addr,(u64,u64)>, blocked_ips:HashSet<Ipv4Addr>, paused_ips:HashSet<Ipv4Addr>, bandwidth: BandwidthLimit, bandwidth_up: HashMap<Ipv4Addr,TokenBucket>, bandwidth_down: HashMap<Ipv4Addr,TokenBucket>, bandwidth_seen: HashMap<Ipv4Addr,Instant>, ttl_normalize: bool, queue_up: QueueTreeLimiter, queue_down: QueueTreeLimiter, flow_class: HashMap<Key,TrafficClass>, flow_down_bytes: HashMap<Key,u64>, flow_udp_small: HashMap<Key,(u32,Instant)> }
 impl Default for Nat {
     fn default() -> Self {
         Self {
@@ -452,6 +452,7 @@ impl Default for Nat {
             queue_down: QueueTreeLimiter::default(),
             flow_class: HashMap::new(),
             flow_down_bytes: HashMap::new(),
+            flow_udp_small: HashMap::new(),
         }
     }
 }
@@ -477,6 +478,7 @@ impl Nat {
         self.back.clear();
         self.flow_class.clear();
         self.flow_down_bytes.clear();
+        self.flow_udp_small.clear();
     }
     /// Pause per IP lease: SNAT+DNAT didrop, lease DHCP utuh.
     pub fn set_paused_ips(&mut self, ips: &[Ipv4Addr]) {
@@ -567,6 +569,17 @@ impl Nat {
     pub fn outbound_at(&mut self,p:&mut [u8],public:Ipv4Addr,now:Instant)->NatOutcome{
         self.outbound_classified(p,public,now,None)
     }
+    /// Pola game: aliran UDP paket kecil berkelanjutan
+    /// (>=24 paket <=600 byte dalam 10 dtk, bukan DNS/NTP/
+    /// QUIC) naik kelas browsing -> game. Hint domain/port
+    /// yang sudah dikenal tidak ditimpa.
+    fn note_udp_pattern(&mut self,key:Key,proto:u8,remote_port:u16,len:usize,now:Instant,class:TrafficClass)->TrafficClass{
+        if proto!=17||len>600||matches!(remote_port,53|123|443){return class;}
+        let e=self.flow_udp_small.entry(key).or_insert((0,now));
+        if now.saturating_duration_since(e.1).as_secs()>=10{*e=(0,now);}
+        e.0+=1;
+        if class==TrafficClass::Browsing&&e.0>=24{TrafficClass::Game}else{class}
+    }
     pub fn outbound_classified(&mut self,p:&mut [u8],public:Ipv4Addr,now:Instant,hint:Option<TrafficClass>)->NatOutcome{
         if p.len()<20||p[0]>>4!=4{return NatOutcome::Drop;} let ihl=(p[0]&15) as usize*4;
         if ihl<20||p.len()<ihl{return NatOutcome::Drop;}
@@ -578,6 +591,7 @@ impl Nat {
         let dport=if proto==1{0}else{u16::from_be_bytes([p[ihl+2],p[ihl+3]])};
         let flow=Key{proto,ip:src,port:sport};
         let class=hint.or_else(||self.flow_class.get(&flow).copied()).unwrap_or_else(||classify_port(proto,dport));
+        let class=self.note_udp_pattern(flow,proto,dport,p.len(),now,class);
         self.flow_class.insert(flow,class);
         if !self.queue_up.allow(class,p.len(),now) { return NatOutcome::RateLimited; }
         let key=Key{proto,ip:src,port:sport};
@@ -616,6 +630,7 @@ impl Nat {
         if class==TrafficClass::Browsing && *down_total>4*1024*1024 {
             class=TrafficClass::Download;
         }
+        class=self.note_udp_pattern(key,proto,sport,p.len(),now,class);
         self.flow_class.insert(key,class);
         if !self.queue_down.allow(class,p.len(),now) { return NatOutcome::RateLimited; }
         self.traffic.entry(key.ip).or_default().1 += p.len() as u64;

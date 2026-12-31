@@ -195,6 +195,12 @@ const IDC_HISTORY_APPLY: i32 = 1068;
 const IDC_QUEUE_TREE: i32 = 1077;
 const IDC_QUEUE_TOTAL: i32 = 1078;
 const IDC_QUEUE_TOTAL_UNIT: i32 = 1079;
+const IDC_QUEUE_SHARES_LABEL: i32 = 1080;
+const IDC_QUEUE_SHARE_CALL: i32 = 1081;
+const IDC_QUEUE_SHARE_GAME: i32 = 1082;
+const IDC_QUEUE_SHARE_BROWSE: i32 = 1083;
+const IDC_QUEUE_SHARE_YT: i32 = 1084;
+const IDC_QUEUE_SHARE_DL: i32 = 1085;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -777,6 +783,12 @@ struct Controls {
     queue_tree: HWND,
     queue_total: HWND,
     queue_total_unit: HWND,
+    queue_shares_label: HWND,
+    queue_share_call: HWND,
+    queue_share_game: HWND,
+    queue_share_browse: HWND,
+    queue_share_yt: HWND,
+    queue_share_dl: HWND,
     ttl_normalize: HWND,
     portal_code_label: HWND,
     portal_code: HWND,
@@ -882,6 +894,12 @@ impl Controls {
             queue_tree: n,
             queue_total: n,
             queue_total_unit: n,
+            queue_shares_label: n,
+            queue_share_call: n,
+            queue_share_game: n,
+            queue_share_browse: n,
+            queue_share_yt: n,
+            queue_share_dl: n,
             ttl_normalize: n,
             portal_code_label: n,
             portal_code: n,
@@ -925,7 +943,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 99] {
+    fn all(&self) -> [HWND; 105] {
         [
             self.heading,
             self.subtitle,
@@ -986,6 +1004,12 @@ impl Controls {
             self.queue_tree,
             self.queue_total,
             self.queue_total_unit,
+            self.queue_shares_label,
+            self.queue_share_call,
+            self.queue_share_game,
+            self.queue_share_browse,
+            self.queue_share_yt,
+            self.queue_share_dl,
             self.ttl_normalize,
             self.portal_code_label,
             self.portal_code,
@@ -1870,6 +1894,17 @@ impl App {
         self.queue_tree.enabled = is_checked(self.controls.queue_tree);
         if let Some(v) = parse_kbps(self.controls.queue_total) {
             self.queue_tree.total_kbps = v;
+        }
+        for (hwnd, slot) in [
+            (self.controls.queue_share_call, &mut self.queue_tree.call_share_pct),
+            (self.controls.queue_share_game, &mut self.queue_tree.game_share_pct),
+            (self.controls.queue_share_browse, &mut self.queue_tree.browsing_share_pct),
+            (self.controls.queue_share_yt, &mut self.queue_tree.youtube_share_pct),
+            (self.controls.queue_share_dl, &mut self.queue_tree.download_share_pct),
+        ] {
+            if let Some(v) = parse_kbps(hwnd) {
+                *slot = v;
+            }
         }
         self.ttl_normalize = is_checked(self.controls.ttl_normalize);
         self.portal_monitor_enabled =
@@ -3178,6 +3213,21 @@ impl App {
         c.queue_total_unit = self.create_setting(
             "STATIC", t.bandwidth_total, child | SS_NOPREFIX,
             IDC_QUEUE_TOTAL_UNIT, f)?;
+        c.queue_shares_label = self.create_setting(
+            "STATIC", t.queue_shares, child | SS_NOPREFIX,
+            IDC_QUEUE_SHARES_LABEL, f)?;
+        for (slot, id) in [
+            (&mut c.queue_share_call, IDC_QUEUE_SHARE_CALL),
+            (&mut c.queue_share_game, IDC_QUEUE_SHARE_GAME),
+            (&mut c.queue_share_browse, IDC_QUEUE_SHARE_BROWSE),
+            (&mut c.queue_share_yt, IDC_QUEUE_SHARE_YT),
+            (&mut c.queue_share_dl, IDC_QUEUE_SHARE_DL),
+        ] {
+            *slot = self.create_setting(
+                "EDIT", "", child | tab | border
+                    | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+                id, f)?;
+        }
         // Portal voucher MikroTik: kode (password edit, DPAPI
         // saat Simpan) + checkbox pantau/login otomatis, lalu
         // URL cek status dan URL login yang bisa diubah.
@@ -3474,6 +3524,15 @@ impl App {
             set_checked(self.controls.queue_tree, self.queue_tree.enabled);
             set_text(self.controls.queue_total,
                 &self.queue_tree.total_kbps.to_string());
+            for (hwnd, v) in [
+                (self.controls.queue_share_call, self.queue_tree.call_share_pct),
+                (self.controls.queue_share_game, self.queue_tree.game_share_pct),
+                (self.controls.queue_share_browse, self.queue_tree.browsing_share_pct),
+                (self.controls.queue_share_yt, self.queue_tree.youtube_share_pct),
+                (self.controls.queue_share_dl, self.queue_tree.download_share_pct),
+            ] {
+                set_text(hwnd, &v.to_string());
+            }
             set_checked(self.controls.ttl_normalize, self.ttl_normalize);
             set_text(self.controls.portal_code, &self.voucher_code.clone());
             set_checked(
@@ -3729,6 +3788,13 @@ impl App {
         move_window(c.queue_tree, x, y + s(3), label_w + s(196), s(24), true);
         move_window(c.queue_total, field_x + s(208), y, s(96), s(26), true);
         move_window(c.queue_total_unit, field_x + s(308), y + s(5), s(120), s(18), true);
+        y += s(26) + s(6);
+        move_window(c.queue_shares_label, x, y + s(5), label_w + s(196), s(18), true);
+        for (i, hwnd) in [c.queue_share_call, c.queue_share_game,
+            c.queue_share_browse, c.queue_share_yt, c.queue_share_dl]
+            .into_iter().enumerate() {
+            move_window(hwnd, field_x + s(208) + s(i as i32 * 52), y, s(46), s(26), true);
+        }
         y += s(26) + s(6);
         move_window(c.portal_code_label, x, y + s(5), label_w, s(18), true);
         move_window(c.portal_code, field_x, y, s(170), s(26), true);
@@ -4456,6 +4522,10 @@ impl App {
         set_enabled(c.auto_fair, bandwidth_enabled);
         set_enabled(c.queue_tree, bandwidth_enabled);
         set_enabled(c.queue_total, bandwidth_enabled);
+        for hwnd in [c.queue_share_call, c.queue_share_game,
+            c.queue_share_browse, c.queue_share_yt, c.queue_share_dl] {
+            set_enabled(hwnd, bandwidth_enabled);
+        }
         set_enabled(c.ttl_normalize, bandwidth_enabled);
         // DNS forwarder hanya Mode Router; IP kustom hanya
         // mode Custom. Pilihan combobox mengikuti dns_mode
@@ -4584,6 +4654,7 @@ impl App {
         set_text(c.auto_fair, t.auto_fair);
         set_text(c.queue_tree, t.queue_tree);
         set_text(c.queue_total_unit, t.bandwidth_total);
+        set_text(c.queue_shares_label, t.queue_shares);
         set_text(c.ttl_normalize, t.ttl_normalize);
         set_text(c.portal_code_label, t.portal_code);
         set_text(c.portal_monitor, t.portal_monitor);

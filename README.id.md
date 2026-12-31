@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.6.1-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.7.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -59,12 +59,15 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   arah, bawaan mati), atau Auto-Fair membagi anggaran total rata ke
   klien aktif 10 detik terakhir. Berlaku live.
 - **Queue tree (HTB)** — kelas trafik ala MikroTik
-  (video call > browsing > YouTube > unduhan) berbagi total yang
+  (video call > game > browsing > YouTube > unduhan) berbagi total yang
   dapat diatur per arah, bawaan mati. Tiap kelas punya jaminan share
-  (default 30/30/25/15%) dan boleh meminjam surplus yang menganggur;
+  (default 25/15/25/20/15%, dapat diubah di Pengaturan) dan boleh meminjam surplus yang menganggur;
   kelas rendah tidak bisa meminjam cadangan kelas lebih tinggi, jadi
   banjir unduhan tidak menghabiskan jatah call. Klasifikasi memakai
-  jawaban DNS, SNI TLS, port (STUN/TURN/RTP, torrent), dan ukuran
+  jawaban DNS, SNI TLS, port (STUN/TURN/RTP, port game dikenal seperti
+  Valorant/PUBG 7000-8000 dan Steam 27015-27036, torrent), domain game
+  (Mobile Legends, PUBG, Free Fire, Valorant, ...), pola flow UDP paket
+  kecil berkelanjutan, dan ukuran
   flow (flow browsing lewat 4 MiB menjadi unduhan). Checkbox
   Pengaturan + total kbps, atau API lokal; berlaku live.
 - **Normalisasi TTL** — paket NAT keluar ber-TTL 128, nilai bawaan

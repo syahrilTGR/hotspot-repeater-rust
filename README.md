@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.6.1-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.7.0-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -56,12 +56,15 @@ old hardware with old GPU drivers.
   direction, off by default), or Auto-Fair sharing a total budget
   evenly across clients active in the last 10 seconds. Applies live.
 - **Queue tree (HTB)** — MikroTik-style traffic classes
-  (video call > browsing > YouTube > downloads) sharing a configurable
+  (video call > game > browsing > YouTube > downloads) sharing a configurable
   total per direction, off by default. Each class has a guaranteed
-  share (30/30/25/15% by default) and may borrow the idle surplus;
+  share (25/15/25/20/15% by default, editable in Settings) and may borrow the idle surplus;
   lower classes cannot borrow the reserve kept for higher ones, so a
   download flood does not starve a call. Classification uses DNS
-  answers, TLS SNI, ports (STUN/TURN/RTP, torrent), and flow size
+  answers, TLS SNI, ports (STUN/TURN/RTP, known game ports such as
+  Valorant/PUBG 7000-8000 and Steam 27015-27036, torrent), game domains
+  (Mobile Legends, PUBG, Free Fire, Valorant, ...), sustained small-packet
+  UDP flow patterns, and flow size
   (a browsing flow past 4 MiB becomes a download). Settings checkbox
   + total kbps, or the local API; applies live.
 - **TTL normalization** — outbound NAT packets leave with TTL 128,
@@ -259,7 +262,7 @@ Invoke-RestMethod http://127.0.0.1:47831/api/v1/status -Headers @{Authorization=
 | POST | `/api/v1/clients/pause` \| `/clients/resume` | `{"mac":"AA-BB-CC-DD-EE-FF"}` | updated config |
 | POST | `/api/v1/clients/blacklist` | `{"mac":"…","blacklisted":true}` | updated config |
 | POST | `/api/v1/limits/bandwidth` | `{"per_client_kbps":0,"total_kbps":10000,"auto_fair":true}` | updated config |
-| POST | `/api/v1/limits/queue-tree` | `{"enabled":true,"total_kbps":10000,"call_share_pct":30,"browsing_share_pct":30,"youtube_share_pct":25,"download_share_pct":15}` | updated config |
+| POST | `/api/v1/limits/queue-tree` | `{"enabled":true,"total_kbps":10000,"call_share_pct":25,"game_share_pct":15,"browsing_share_pct":25,"youtube_share_pct":20,"download_share_pct":15}` | updated config |
 | POST | `/api/v1/limits/night` | `{"mac":"…","enabled":true,"start":"22:00","end":"06:00"}` (`"remove":true` deletes) | updated config |
 | POST | `/api/v1/limits/youtube` | `{"mac":"…","enabled":true,"session_minutes":30,"break_minutes":15,"daily_minutes":240}` (`"remove":true` deletes) | updated config |
 

@@ -1,5 +1,5 @@
 //! Queue tree ala MikroTik HTB: kelas trafik berprioritas
-//! (video call > browsing > YouTube > unduhan) berbagi total
+//! (video call > game > browsing > YouTube > unduhan) berbagi total
 //! bandwidth per arah. Tiap kelas punya jaminan (share % dari
 //! total) dan boleh meminjam sisa total; peminjaman kelas
 //! rendah dibatasi cadangan token untuk kelas lebih tinggi,
@@ -14,14 +14,16 @@ use std::time::Instant;
 #[serde(rename_all = "lowercase")]
 pub enum TrafficClass {
     Call,
+    Game,
     Browsing,
     Youtube,
     Download,
 }
 
 impl TrafficClass {
-    pub const ALL: [TrafficClass; 4] = [
+    pub const ALL: [TrafficClass; 5] = [
         TrafficClass::Call,
+        TrafficClass::Game,
         TrafficClass::Browsing,
         TrafficClass::Youtube,
         TrafficClass::Download,
@@ -29,14 +31,16 @@ impl TrafficClass {
     pub fn index(self) -> usize {
         match self {
             TrafficClass::Call => 0,
-            TrafficClass::Browsing => 1,
-            TrafficClass::Youtube => 2,
-            TrafficClass::Download => 3,
+            TrafficClass::Game => 1,
+            TrafficClass::Browsing => 2,
+            TrafficClass::Youtube => 3,
+            TrafficClass::Download => 4,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             TrafficClass::Call => "call",
+            TrafficClass::Game => "game",
             TrafficClass::Browsing => "browsing",
             TrafficClass::Youtube => "youtube",
             TrafficClass::Download => "download",
@@ -47,9 +51,10 @@ impl TrafficClass {
     fn borrow_reserve(self) -> f64 {
         match self {
             TrafficClass::Call => 0.0,
-            TrafficClass::Browsing => 0.10,
-            TrafficClass::Youtube => 0.25,
-            TrafficClass::Download => 0.40,
+            TrafficClass::Game => 0.05,
+            TrafficClass::Browsing => 0.15,
+            TrafficClass::Youtube => 0.30,
+            TrafficClass::Download => 0.45,
         }
     }
 }
@@ -72,6 +77,19 @@ fn is_call_domain(host: &str) -> bool {
     SUFFIXES
         .iter()
         .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+/// Domain game online yang dikenal (Mobile Legends,
+/// PUBG, Free Fire, Valorant, dan sejenisnya).
+fn is_game_domain(host: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "mobilelegends", "moonton", "pubg", "garena",
+        "freefire", "riotgames", "valorant", "levelinfinite",
+        "tencentgames", "hoyoverse", "mihoyo", "roblox.com",
+        "minecraft.net", "battle.net", "blizzard.com",
+        "callofduty.com", "ea.com", "ubisoft.com",
+    ];
+    NEEDLES.iter().any(|n| host.contains(n))
 }
 
 /// Domain unduhan/update besar yang dikenal.
@@ -102,6 +120,9 @@ pub fn classify_domain(host: &str) -> Option<TrafficClass> {
     if is_call_domain(&host) {
         return Some(TrafficClass::Call);
     }
+    if is_game_domain(&host) {
+        return Some(TrafficClass::Game);
+    }
     if is_download_domain(&host) {
         return Some(TrafficClass::Download);
     }
@@ -110,19 +131,31 @@ pub fn classify_domain(host: &str) -> Option<TrafficClass> {
 
 /// Klasifikasi dari protokol + port remote (server).
 /// UDP 3478/5349 STUN/TURN, 5060 SIP, rentang RTP WebRTC
-/// 16384-32767 = call; torrent 6881-6889 = unduhan;
-/// sisanya browsing (default TCP 80/443 dan lain-lain).
+/// 16384-32767 = call; port game dikenal (Valorant/PUBG
+/// 7000-8000, Steam/Source 27015-27036, Unreal 7777-7787,
+/// CoD/Xbox 3074, Battle.net 6112-6119, Minecraft Bedrock
+/// 19132-19133) = game, dicek sebelum rentang RTP;
+/// torrent 6881-6889 = unduhan; sisanya browsing.
 pub fn classify_port(proto: u8, remote_port: u16) -> TrafficClass {
     if proto == 17 {
         match remote_port {
+            3074 | 3724 | 6112..=6119 | 7000..=8000
+            | 19132..=19133 | 25565
+            | 27015..=27036 => return TrafficClass::Game,
             3478 | 5349 | 5060 | 5061 => return TrafficClass::Call,
             16384..=32767 => return TrafficClass::Call,
             6881..=6889 => return TrafficClass::Download,
             _ => {}
         }
     }
-    if proto == 6 && (6881..=6889).contains(&remote_port) {
-        return TrafficClass::Download;
+    if proto == 6 {
+        match remote_port {
+            3724 | 6112..=6119 | 25565 | 27015..=27036 => {
+                return TrafficClass::Game
+            }
+            6881..=6889 => return TrafficClass::Download,
+            _ => {}
+        }
     }
     TrafficClass::Browsing
 }
@@ -135,6 +168,11 @@ pub struct QueueTree {
     pub total_kbps: u32,
     /// Jaminan share % total per kelas; jumlah <= 100.
     pub call_share_pct: u32,
+    /// Config lama tanpa field ini = 0 (tetap sah, jumlah
+    /// share lama tidak berubah); migrasi config file lama
+    /// menyeimbangkan ulang ke default baru.
+    #[serde(default)]
+    pub game_share_pct: u32,
     pub browsing_share_pct: u32,
     pub youtube_share_pct: u32,
     pub download_share_pct: u32,
@@ -145,9 +183,10 @@ impl Default for QueueTree {
         Self {
             enabled: false,
             total_kbps: 10000,
-            call_share_pct: 30,
-            browsing_share_pct: 30,
-            youtube_share_pct: 25,
+            call_share_pct: 25,
+            game_share_pct: 15,
+            browsing_share_pct: 25,
+            youtube_share_pct: 20,
             download_share_pct: 15,
         }
     }
@@ -157,10 +196,21 @@ impl QueueTree {
     pub fn share_pct(&self, class: TrafficClass) -> u32 {
         match class {
             TrafficClass::Call => self.call_share_pct,
+            TrafficClass::Game => self.game_share_pct,
             TrafficClass::Browsing => self.browsing_share_pct,
             TrafficClass::Youtube => self.youtube_share_pct,
             TrafficClass::Download => self.download_share_pct,
         }
+    }
+    /// Config file lama (sebelum kelas game): seimbangkan
+    /// ulang share ke default baru, enabled/total tetap.
+    pub fn migrate_legacy_shares(&mut self) {
+        let d = QueueTree::default();
+        self.call_share_pct = d.call_share_pct;
+        self.game_share_pct = d.game_share_pct;
+        self.browsing_share_pct = d.browsing_share_pct;
+        self.youtube_share_pct = d.youtube_share_pct;
+        self.download_share_pct = d.download_share_pct;
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.enabled
@@ -175,12 +225,13 @@ impl QueueTree {
             ));
         }
         let sum = self.call_share_pct
+            + self.game_share_pct
             + self.browsing_share_pct
             + self.youtube_share_pct
             + self.download_share_pct;
         if sum > 100 {
             return Err(format!(
-                "queue tree share call+browsing+youtube+download harus <= 100%, bukan {sum}%"
+                "queue tree share call+game+browsing+youtube+download harus <= 100%, bukan {sum}%"
             ));
         }
         for class in TrafficClass::ALL {
@@ -213,7 +264,7 @@ impl Bucket {
 pub struct QueueTreeLimiter {
     config: QueueTree,
     parent: Option<Bucket>,
-    classes: [Option<Bucket>; 4],
+    classes: [Option<Bucket>; 5],
 }
 
 impl Default for QueueTreeLimiter {
@@ -224,7 +275,7 @@ impl Default for QueueTreeLimiter {
 
 impl QueueTreeLimiter {
     pub fn new(config: QueueTree) -> Self {
-        Self { config, parent: None, classes: [None; 4] }
+        Self { config, parent: None, classes: [None; 5] }
     }
     pub fn set_config(&mut self, config: QueueTree) {
         self.config = if config.validate().is_ok() {
@@ -233,7 +284,7 @@ impl QueueTreeLimiter {
             QueueTree::default()
         };
         self.parent = None;
-        self.classes = [None; 4];
+        self.classes = [None; 5];
     }
     #[cfg(test)]
     pub fn config(&self) -> QueueTree {
@@ -303,6 +354,17 @@ mod tests {
         assert!(QueueTree { call_share_pct: 90, ..enabled(10000) }
             .validate()
             .is_err());
+        // Config lama tanpa game_share_pct tetap sah.
+        let legacy: QueueTree = serde_json::from_str(
+            r#"{"enabled":true,"total_kbps":10000,"call_share_pct":30,"browsing_share_pct":30,"youtube_share_pct":25,"download_share_pct":15}"#,
+        ).unwrap();
+        assert_eq!(legacy.game_share_pct, 0);
+        assert!(legacy.validate().is_ok());
+        let mut migrated = legacy;
+        migrated.migrate_legacy_shares();
+        assert!(migrated.enabled && migrated.total_kbps == 10000);
+        assert_eq!(migrated.game_share_pct, 15);
+        assert!(migrated.validate().is_ok());
     }
 
     #[test]
@@ -312,6 +374,13 @@ mod tests {
         assert_eq!(classify_domain("call.whatsapp.net"), Some(TrafficClass::Call));
         assert_eq!(classify_domain("download.microsoft.com"), Some(TrafficClass::Download));
         assert_eq!(classify_domain("example.com"), None);
+        assert_eq!(classify_domain("sg.mobilelegends.com"), Some(TrafficClass::Game));
+        assert_eq!(classify_domain("api.pubgmobile.com"), Some(TrafficClass::Game));
+        assert_eq!(classify_domain("freefiremobile.com"), Some(TrafficClass::Game));
+        assert_eq!(classify_domain("auth.riotgames.com"), Some(TrafficClass::Game));
+        assert_eq!(classify_port(17, 7500), TrafficClass::Game);
+        assert_eq!(classify_port(17, 27015), TrafficClass::Game);
+        assert_eq!(classify_port(17, 3074), TrafficClass::Game);
         assert_eq!(classify_port(17, 3478), TrafficClass::Call);
         assert_eq!(classify_port(17, 20000), TrafficClass::Call);
         assert_eq!(classify_port(6, 6881), TrafficClass::Download);
@@ -334,6 +403,7 @@ mod tests {
         // Cadangan + jaminan call: paket call tetap lewat
         // walau unduhan baru saja membanjir.
         assert!(q.allow(TrafficClass::Call, 1500, t0));
+        assert!(q.allow(TrafficClass::Game, 500, t0));
         assert!(q.allow(TrafficClass::Browsing, 1500, t0));
         // Unduhan tetap ditolak pada saat yang sama.
         assert!(!q.allow(TrafficClass::Download, 1500, t0));
@@ -352,7 +422,7 @@ mod tests {
             }
         }
         // Burst awal jauh di atas jaminan sesaat (15% cap).
-        assert!(first >= 15000, "first={first}");
+        assert!(first >= 12000, "first={first}");
         let t1 = t0 + Duration::from_secs(1);
         let mut second = 0usize;
         for _ in 0..200 {
@@ -360,7 +430,7 @@ mod tests {
                 second += 1000;
             }
         }
-        assert!(second >= 15000, "second={second}");
+        assert!(second >= 12000, "second={second}");
     }
 
     #[test]

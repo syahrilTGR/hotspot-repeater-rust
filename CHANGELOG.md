@@ -4,6 +4,19 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-31
+
+### Added
+
+- Game traffic class in the queue tree, below video call and above
+  browsing: call > game > browsing > YouTube > downloads, guaranteed
+  shares 25/15/25/20/15% by default and now editable per class in
+  Settings and via the local API. Game traffic is detected from DNS/SNI
+  domains (Mobile Legends, PUBG, Free Fire, Valorant, ...), known game
+  ports, and sustained small-packet UDP flow patterns. Existing config
+  files keep working: a queue tree that was on stays on, with shares
+  rebalanced to the new defaults.
+
 ## [0.6.1] - 2026-12-31
 
 ### Changed
