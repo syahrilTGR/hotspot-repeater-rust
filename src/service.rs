@@ -12,7 +12,8 @@ use crate::core::config::{
     backup_config_on_start, BandwidthLimit, Config, DnsMode, Mode,
 };
 use crate::core::usage::{
-    LocalDate, UsageStore, UsageTracker, FLUSH_INTERVAL_SECS, RETENTION_DAYS,
+    device_name_key, LocalDate, UsageStore, UsageTracker, FLUSH_INTERVAL_SECS,
+    RETENTION_DAYS,
 };
 use crate::core::schedule::{
     active_schedule_macs, effective_paused_macs, sanitized_schedules,
@@ -272,8 +273,8 @@ impl Default for PortalMonitor {
             enabled: false,
             auto_login: true,
             code_dpapi: String::new(),
-            status_url: crate::core::portal::DEFAULT_STATUS_URL.into(),
-            login_url: crate::core::portal::DEFAULT_LOGIN_URL.into(),
+            status_url: String::new(),
+            login_url: String::new(),
             state: None,
             remaining_secs: None,
             remaining_at: None,
@@ -2715,17 +2716,32 @@ impl Service {
     /// lokal hari ini + delta pending yang belum ter-flush.
     fn fill_today_usage(&mut self, clients: &mut [Client]) {
         let today = local_date();
-        let mut totals: std::collections::HashMap<[u8; 6], (u64, u64)> =
+        // Kunci nama + MAC: device yang MAC acaknya berubah
+        // hari ini tetap satu total (baris SQLite sudah
+        // digabung per device oleh totals_on).
+        let mut by_name: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
+        let mut by_mac: std::collections::HashMap<[u8; 6], (u64, u64)> =
             std::collections::HashMap::new();
         if let Some(store) = &self.usage_store {
             match store.totals_on(today) {
                 Ok(rows) => {
                     for row in rows {
-                        if let Some(mac) = parse_mac(&row.mac) {
-                            totals.insert(
-                                mac,
+                        if let Some(key) =
+                            device_name_key(row.hostname.as_deref())
+                        {
+                            by_name.insert(
+                                key,
                                 (row.upload_bytes, row.download_bytes),
                             );
+                        }
+                        for mac_text in &row.macs {
+                            if let Some(mac) = parse_mac(mac_text) {
+                                by_mac.insert(
+                                    mac,
+                                    (row.upload_bytes, row.download_bytes),
+                                );
+                            }
                         }
                     }
                 }
@@ -2739,15 +2755,26 @@ impl Service {
                 }
             }
         }
-        for (mac, (up, down)) in self.usage_tracker.pending_totals_on(today) {
-            let slot = totals.entry(mac).or_default();
+        for (mac, hostname, up, down) in
+            self.usage_tracker.pending_totals_on(today)
+        {
+            // Pending masuk kunci nama bila hostname dikenal
+            // supaya ikut total device yang MAC-nya berubah;
+            // tanpa nama masuk kunci MAC-nya sendiri.
+            let slot = match device_name_key(hostname.as_deref()) {
+                Some(key) => by_name.entry(key).or_default(),
+                None => by_mac.entry(mac).or_default(),
+            };
             slot.0 = slot.0.saturating_add(up);
             slot.1 = slot.1.saturating_add(down);
         }
         for client in clients.iter_mut() {
-            if let Some((up, down)) = totals.get(&client.mac) {
-                client.today_upload_bytes = *up;
-                client.today_download_bytes = *down;
+            let found = device_name_key(client.hostname.as_deref())
+                .and_then(|key| by_name.get(&key).copied())
+                .or_else(|| by_mac.get(&client.mac).copied());
+            if let Some((up, down)) = found {
+                client.today_upload_bytes = up;
+                client.today_download_bytes = down;
             }
         }
     }

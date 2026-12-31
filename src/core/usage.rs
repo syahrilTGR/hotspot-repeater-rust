@@ -23,7 +23,7 @@ use std::fmt;
 use std::path::Path;
 
 /// Hari riwayat yang dipertahankan (termasuk hari ini).
-pub const RETENTION_DAYS: i64 = 90;
+pub const RETENTION_DAYS: i64 = 365;
 /// Jeda flush delta pending ke SQLite selama hotspot jalan.
 /// Snapshot service berjalan tiap 5 detik; menulis tiap
 /// snapshot tidak perlu — 60 detik membatasi kehilangan data
@@ -116,8 +116,13 @@ impl fmt::Display for LocalDate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyUsage {
     pub date: LocalDate,
-    /// MAC format "AA-BB-CC-DD-EE-FF".
+    /// MAC perwakilan (baris terbaru/terbesar), format
+    /// "AA-BB-CC-DD-EE-FF". Device yang MAC acaknya berubah
+    /// digabung jadi satu baris; semua MAC-nya di `macs`.
     pub mac: String,
+    /// Semua MAC device ini di rentang (MAC acak ponsel bisa
+    /// berganti saat reconnect/lupa jaringan).
+    pub macs: Vec<String>,
     /// Snapshot hostname DHCP terakhir yang diketahui hari itu.
     pub hostname: Option<String>,
     pub upload_bytes: u64,
@@ -138,6 +143,7 @@ impl DailyUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceUsageTotal {
     pub mac: String,
+    pub macs: Vec<String>,
     pub hostname: Option<String>,
     pub upload_bytes: u64,
     pub download_bytes: u64,
@@ -253,13 +259,15 @@ impl UsageStore {
     }
 
     /// Total semua perangkat pada satu tanggal, terbesar dulu.
+    /// Baris MAC acak berbeda dengan hostname sama digabung
+    /// jadi satu device (lihat `merge_daily`).
     pub fn totals_on(&self, date: LocalDate) -> Result<Vec<DailyUsage>, String> {
-        self.query_rows(
+        Ok(merge_daily(self.query_rows(
             "SELECT date, mac, hostname, upload_bytes, download_bytes
              FROM daily_usage WHERE date = ?1
              ORDER BY upload_bytes + download_bytes DESC, mac",
             params![date.to_string()],
-        )
+        )?))
     }
 
     /// Baris harian `days` hari terakhir termasuk `today`
@@ -270,13 +278,22 @@ impl UsageStore {
         today: LocalDate,
         days: i64,
     ) -> Result<Vec<DailyUsage>, String> {
-        let from = today.add_days(-(days.max(1) - 1));
-        self.query_rows(
+        self.history_range(today.add_days(-(days.max(1) - 1)), today)
+    }
+
+    /// Baris harian rentang tanggal inklusif (Custom di dialog
+    /// Riwayat), digabung per device per hari.
+    pub fn history_range(
+        &self,
+        from: LocalDate,
+        to: LocalDate,
+    ) -> Result<Vec<DailyUsage>, String> {
+        Ok(merge_daily(self.query_rows(
             "SELECT date, mac, hostname, upload_bytes, download_bytes
              FROM daily_usage WHERE date >= ?1 AND date <= ?2
              ORDER BY date DESC, upload_bytes + download_bytes DESC, mac",
-            params![from.to_string(), today.to_string()],
-        )
+            params![from.to_string(), to.to_string()],
+        )?))
     }
 
     /// Total per perangkat selama `days` hari terakhir
@@ -287,39 +304,22 @@ impl UsageStore {
         today: LocalDate,
         days: i64,
     ) -> Result<Vec<DeviceUsageTotal>, String> {
-        let from = today.add_days(-(days.max(1) - 1));
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT mac,
-                        (SELECT hostname FROM daily_usage d2
-                          WHERE d2.mac = d.mac
-                            AND d2.date >= ?1 AND d2.date <= ?2
-                            AND d2.hostname IS NOT NULL
-                            AND d2.hostname <> ''
-                          ORDER BY d2.date DESC LIMIT 1),
-                        SUM(upload_bytes), SUM(download_bytes)
-                 FROM daily_usage d
-                 WHERE date >= ?1 AND date <= ?2
-                 GROUP BY mac
-                 ORDER BY SUM(upload_bytes) + SUM(download_bytes) DESC, mac",
-            )
-            .map_err(|e| format!("gagal menyiapkan query riwayat: {e}"))?;
-        let rows = stmt
-            .query_map(
-                params![from.to_string(), today.to_string()],
-                |row| {
-                    Ok(DeviceUsageTotal {
-                        mac: row.get(0)?,
-                        hostname: row.get(1)?,
-                        upload_bytes: row.get::<_, i64>(2)?.max(0) as u64,
-                        download_bytes: row.get::<_, i64>(3)?.max(0) as u64,
-                    })
-                },
-            )
-            .map_err(|e| format!("gagal membaca riwayat: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("gagal membaca riwayat: {e}"))
+        self.totals_range(today.add_days(-(days.max(1) - 1)), today)
+    }
+
+    /// Total per device rentang tanggal inklusif.
+    pub fn totals_range(
+        &self,
+        from: LocalDate,
+        to: LocalDate,
+    ) -> Result<Vec<DeviceUsageTotal>, String> {
+        let rows = self.query_rows(
+            "SELECT date, mac, hostname, upload_bytes, download_bytes
+             FROM daily_usage WHERE date >= ?1 AND date <= ?2
+             ORDER BY date DESC, upload_bytes + download_bytes DESC, mac",
+            params![from.to_string(), to.to_string()],
+        )?;
+        Ok(merge_device_totals(rows))
     }
 
     /// Hapus baris lebih tua dari retensi: yang dipertahankan
@@ -369,6 +369,7 @@ impl UsageStore {
             };
             out.push(DailyUsage {
                 date,
+                macs: vec![mac.clone()],
                 mac,
                 hostname: hostname.filter(|h| !h.is_empty()),
                 upload_bytes: up.max(0) as u64,
@@ -377,6 +378,185 @@ impl UsageStore {
         }
         Ok(out)
     }
+}
+
+/// Kunci nama device: hostname DHCP dinormalisasi
+/// (trim + huruf kecil). Kosong = tidak punya nama.
+pub fn device_name_key(hostname: Option<&str>) -> Option<String> {
+    hostname
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+/// Komponen identitas device dari baris mentah: dua baris
+/// device yang sama bila MAC-nya sama ATAU hostname-nya sama
+/// (union-find). Ponsel dengan MAC acak (private Wi-Fi
+/// address) berganti MAC saat reconnect/lupa jaringan tapi
+/// hostname tetap; sebaliknya device yang ganti nama tetap
+/// terhubung lewat MAC yang sama. Baris tanpa hostname hanya
+/// terhubung lewat MAC.
+fn identity_components(rows: &[DailyUsage]) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..rows.len()).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut by_mac: HashMap<&str, usize> = HashMap::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        for mac in &row.macs {
+            if let Some(&j) = by_mac.get(mac.as_str()) {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                if a != b {
+                    parent[a] = b;
+                }
+            } else {
+                by_mac.insert(mac.as_str(), i);
+            }
+        }
+        if let Some(key) = device_name_key(row.hostname.as_deref()) {
+            if let Some(&j) = by_name.get(&key) {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                if a != b {
+                    parent[a] = b;
+                }
+            } else {
+                by_name.insert(key, i);
+            }
+        }
+    }
+    (0..rows.len()).map(|i| find(&mut parent, i)).collect()
+}
+
+/// Nama + MAC perwakilan satu komponen: hostname dari baris
+/// bertanggal terbaru (seri: total terbesar), MAC dari baris
+/// yang sama. `prefer` membatasi pilihan ke baris tertentu
+/// (mis. tanggal yang sama) bila ada hostname di sana.
+fn component_identity(
+    rows: &[DailyUsage],
+    idxs: &[usize],
+    prefer: Option<&[usize]>,
+) -> (Option<String>, String, Vec<String>) {
+    let pick = |pool: &[usize]| {
+        pool.iter()
+            .copied()
+            .filter(|&i| device_name_key(rows[i].hostname.as_deref()).is_some())
+            .max_by_key(|&i| (rows[i].date, rows[i].total_bytes()))
+    };
+    let chosen = prefer
+        .and_then(pick)
+        .or_else(|| pick(idxs))
+        .or_else(|| {
+            idxs.iter()
+                .copied()
+                .max_by_key(|&i| (rows[i].date, rows[i].total_bytes()))
+        })
+        .expect("komponen tidak kosong");
+    let mut macs: Vec<String> = idxs
+        .iter()
+        .flat_map(|&i| rows[i].macs.iter().cloned())
+        .collect();
+    macs.sort();
+    macs.dedup();
+    (
+        rows[chosen]
+            .hostname
+            .clone()
+            .filter(|h| !h.trim().is_empty()),
+        rows[chosen].mac.clone(),
+        macs,
+    )
+}
+
+/// Gabungkan baris harian per device per tanggal: MAC acak
+/// yang berubah di hari yang sama jadi satu baris bernama
+/// hostname device-nya.
+pub fn merge_daily(rows: Vec<DailyUsage>) -> Vec<DailyUsage> {
+    let comp = identity_components(&rows);
+    let mut groups: Vec<(usize, LocalDate, Vec<usize>)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.0 == comp[i] && g.1 == row.date)
+        {
+            g.2.push(i);
+        } else {
+            groups.push((comp[i], row.date, vec![i]));
+        }
+    }
+    let mut out: Vec<DailyUsage> = groups
+        .iter()
+        .map(|(root, date, idxs)| {
+            let comp_idxs: Vec<usize> = (0..rows.len())
+                .filter(|&i| comp[i] == *root)
+                .collect();
+            let (hostname, mac, macs) =
+                component_identity(&rows, &comp_idxs, Some(idxs));
+            DailyUsage {
+                date: *date,
+                mac,
+                macs,
+                hostname,
+                upload_bytes: idxs
+                    .iter()
+                    .map(|&i| rows[i].upload_bytes)
+                    .sum(),
+                download_bytes: idxs
+                    .iter()
+                    .map(|&i| rows[i].download_bytes)
+                    .sum(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then(b.total_bytes().cmp(&a.total_bytes()))
+            .then(a.mac.cmp(&b.mac))
+    });
+    out
+}
+
+/// Gabungkan total per device selama rentang: satu baris per
+/// device, nama snapshot terbaru, semua MAC acaknya tercatat.
+pub fn merge_device_totals(rows: Vec<DailyUsage>) -> Vec<DeviceUsageTotal> {
+    let comp = identity_components(&rows);
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in 0..rows.len() {
+        if let Some(g) = groups.iter_mut().find(|g| g.0 == comp[i]) {
+            g.1.push(i);
+        } else {
+            groups.push((comp[i], vec![i]));
+        }
+    }
+    let mut out: Vec<DeviceUsageTotal> = groups
+        .iter()
+        .map(|(_, idxs)| {
+            let (hostname, mac, macs) = component_identity(&rows, idxs, None);
+            DeviceUsageTotal {
+                mac,
+                macs,
+                hostname,
+                upload_bytes: idxs
+                    .iter()
+                    .map(|&i| rows[i].upload_bytes)
+                    .sum(),
+                download_bytes: idxs
+                    .iter()
+                    .map(|&i| rows[i].download_bytes)
+                    .sum(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.total_bytes()
+            .cmp(&a.total_bytes())
+            .then(a.mac.cmp(&b.mac))
+    });
+    out
 }
 
 /// Pengubah counter sesi kumulatif -> delta harian pending.
@@ -487,16 +667,19 @@ impl UsageTracker {
     pub fn pending_totals_on(
         &self,
         date: LocalDate,
-    ) -> HashMap<[u8; 6], (u64, u64)> {
-        let mut out: HashMap<[u8; 6], (u64, u64)> = HashMap::new();
-        for ((d, mac), e) in &self.pending {
-            if *d == date {
-                let slot = out.entry(*mac).or_default();
-                slot.0 = slot.0.saturating_add(e.upload_bytes);
-                slot.1 = slot.1.saturating_add(e.download_bytes);
-            }
-        }
-        out
+    ) -> Vec<([u8; 6], Option<String>, u64, u64)> {
+        self.pending
+            .iter()
+            .filter(|((d, _), _)| *d == date)
+            .map(|((_, mac), e)| {
+                (
+                    *mac,
+                    e.hostname.clone(),
+                    e.upload_bytes,
+                    e.download_bytes,
+                )
+            })
+            .collect()
     }
 
     /// Lupakan baseline semua MAC (runtime berhenti): sesi
@@ -642,6 +825,79 @@ mod tests {
     }
 
     #[test]
+    fn random_mac_same_hostname_merges_per_device() {
+        let path = temp_db("random-mac");
+        let mut store = UsageStore::open(&path).unwrap();
+        let today = date(2026, 12, 31);
+        const MAC_R1: [u8; 6] = [0xD6, 0x0C, 0xA5, 0x61, 0xAF, 0xC8];
+        const MAC_R2: [u8; 6] = [0x8E, 0x63, 0xA2, 0xEE, 0x83, 0xAC];
+        store
+            .add_deltas(&[
+                // Device sama, MAC acak berubah hari yang sama.
+                delta(today, MAC_R1, Some("Redmi-13"), 70, 1600),
+                delta(today, MAC_R2, Some("redmi-13"), 20, 300),
+                delta(today.add_days(-1), MAC_R1, Some("Redmi-13"), 10, 100),
+                // Tanpa hostname: tetap per MAC, tidak digabung.
+                delta(today, MAC_A, None, 1, 2),
+                delta(today, MAC_B, None, 3, 4),
+            ])
+            .unwrap();
+
+        let history = store.history(today, 7).unwrap();
+        let merged: Vec<_> = history
+            .iter()
+            .filter(|r| r.hostname.as_deref() == Some("Redmi-13")
+                || r.hostname.as_deref() == Some("redmi-13"))
+            .collect();
+        assert_eq!(merged.len(), 2); // hari ini + kemarin
+        assert_eq!(merged[0].date, today);
+        assert_eq!(
+            (merged[0].upload_bytes, merged[0].download_bytes),
+            (90, 1900)
+        );
+        assert_eq!(merged[0].macs.len(), 2);
+        assert_eq!(history.len(), 4); // + 2 baris tanpa nama
+
+        let totals = store.totals_since(today, 7).unwrap();
+        assert_eq!(totals.len(), 3);
+        assert_eq!(totals[0].total_bytes(), 2100);
+        assert_eq!(totals[0].macs.len(), 2);
+        assert!(totals[0].hostname.is_some());
+
+        let on = store.totals_on(today).unwrap();
+        assert_eq!(on.len(), 3);
+        assert_eq!(on[0].total_bytes(), 1990);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn history_range_custom_dates() {
+        let path = temp_db("range");
+        let mut store = UsageStore::open(&path).unwrap();
+        let today = date(2026, 12, 31);
+        store
+            .add_deltas(&[
+                delta(today, MAC_A, Some("HP-A"), 100, 900),
+                delta(today.add_days(-10), MAC_A, Some("HP-A"), 10, 90),
+                delta(today.add_days(-40), MAC_A, Some("HP-A"), 1, 9),
+            ])
+            .unwrap();
+        // Rentang custom kemarin-kemarin: hanya baris -10 hari.
+        let rows = store
+            .history_range(today.add_days(-15), today.add_days(-5))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].date, today.add_days(-10));
+        let totals = store
+            .totals_range(today.add_days(-15), today.add_days(-5))
+            .unwrap();
+        assert_eq!(totals[0].total_bytes(), 100);
+        // Retensi maksimal 1 tahun.
+        assert_eq!(RETENTION_DAYS, 365);
+        cleanup(&path);
+    }
+
+    #[test]
     fn store_prune_keeps_retention_window() {
         let path = temp_db("prune");
         let mut store = UsageStore::open(&path).unwrap();
@@ -691,8 +947,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            tracker.pending_totals_on(day2).get(&MAC_A),
-            Some(&(60, 440))
+            tracker.pending_totals_on(day2),
+            vec![(MAC_A, Some("HP-A".to_string()), 60, 440)]
         );
         tracker.clear_pending();
         assert!(!tracker.has_pending());

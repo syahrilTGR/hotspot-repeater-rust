@@ -4,6 +4,25 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), versi mengikuti
 [Semantic Versioning](https://semver.org/lang/id/).
 
+## [0.2.3] - 2026-12-31
+
+### Diubah
+
+- Field URL status/login portal voucher tidak lagi punya nilai
+  default; keduanya kosong dan diisi sendiri di Pengaturan.
+  Config lama yang sudah terisi tidak diubah. Pantau aktif
+  tanpa URL ditolak saat Simpan dengan pesan wajib isi.
+- Dialog Riwayat pemakaian jadi dua tabel (per perangkat
+  dan per hari: Upload/Download/Total rata kanan, MAC kolom
+  sendiri), menggantikan MessageBox teks yang membungkus acak.
+- Rentang dialog Riwayat Hari/Minggu/Bulan/Custom tanggal
+  Dari/Sampai, bisa melihat hari kemarin-kemarin.
+- Device yang MAC acaknya berubah digabung berdasarkan nama
+  (hostname) di riwayat dan kolom Hari ini, tampil satu baris
+  per device dengan penanda jumlah MAC.
+- Retensi riwayat pemakaian 90 hari menjadi maksimal 1 tahun
+  (365 hari).
+
 ## [0.2.2] - 2026-12-31
 
 ### Ditambahkan
@@ -19,9 +38,8 @@ Semua perubahan penting dicatat di sini. Format mengikuti
 ### Ditambahkan
 
 - Pantau portal voucher MikroTik dari service tiap 60 detik:
-  field kode voucher + URL cek status (default
-  `http://rans.net/status`) + URL login (default
-  `http://rans.net/login`) di Pengaturan, toggle Pantau dan Login
+  field kode voucher + URL cek status + URL login di
+  Pengaturan, toggle Pantau dan Login
   otomatis terpisah. Logout terdeteksi dari halaman status
   ("Hi, <kode>" = sesi aktif), notifikasi tray + log tersamar,
   login otomatis POST MikroTik CHAP MD5 bila challenge ada

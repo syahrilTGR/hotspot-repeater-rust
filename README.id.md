@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.2.2-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.2.3-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -70,8 +70,10 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   atau Custom. Mode terfilter tidak pernah di-race melawan DNS
   upstream/voucher, jadi penyaringan tidak bocor.
 - **Riwayat pemakaian harian (SQLite)** — upload/download per
-  perangkat per hari, retensi 90 hari, kolom "Hari ini" di tabel
-  klien dan tampilan riwayat 7 hari. Config dibackup 5 generasi
+  perangkat per hari, retensi 365 hari, kolom "Hari ini" di tabel
+  klien dan dialog riwayat rentang Hari/Minggu/Bulan/Custom
+  bertabel per perangkat dan per hari (device digabung
+  berdasarkan nama bila MAC acaknya berubah). Config dibackup 5 generasi
   berputar.
 - **Notifikasi upstream** — balloon tray saat upstream putus dan saat
   pulih (sekali per transisi, debounce flap), plus pemberitahuan
@@ -86,9 +88,8 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
 - **Anti-sleep + WLAN power saving mati** selama hotspot aktif
   (keduanya opsional).
 - **Pantau portal voucher + login otomatis (MikroTik)** — service
-  mengecek halaman status portal tiap 60 detik (default
-  `http://rans.net/status`, bisa diubah di Pengaturan bersama URL
-  login). Logout terdeteksi dari halaman status, dinotifikasi ke tray,
+  mengecek halaman status portal tiap 60 detik (URL status dan
+  login diisi di Pengaturan; kedua field kosong secara default). Logout terdeteksi dari halaman status, dinotifikasi ke tray,
   dan — bila toggle **Login otomatis** yang terpisah nyala — login
   ulang otomatis (username = password = kode voucher, CHAP MD5 bila
   portal mengirim challenge, diverifikasi ke halaman status, retry
@@ -208,7 +209,7 @@ SYSTEM + Administrators), selain itu `%APPDATA%\HotspotRepeater\`
 |---|---|
 | `config.json` | SSID, password, upstream, bahasa, mode, setting jaringan, daftar blacklist/pause, toggle. **Password tersimpan plaintext** — lihat Keamanan. |
 | `state.json` | Indeks sharing ICS sebelumnya untuk dipulihkan saat Stop; selamat restart/reboot. Jangan edit/hapus manual saat hotspot jalan. |
-| `usage.db` | Riwayat harian upload/download per perangkat (SQLite, retensi 90 hari). |
+| `usage.db` | Riwayat harian upload/download per perangkat (SQLite, retensi 365 hari). |
 | `hotspot.log` | Log bertimestamp tiap tahap start/stop/autostart/retry plus tahap/kode error. Berotasi 1 MB ke `hotspot.log.old`. File pertama yang dicek bila ada yang gagal. |
 
 ## Cara kerja

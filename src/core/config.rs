@@ -1,6 +1,6 @@
 //! Konfigurasi aplikasi sebagai JSON di disk.
 
-use crate::core::portal::{parse_portal_url, DEFAULT_LOGIN_URL, DEFAULT_STATUS_URL};
+use crate::core::portal::parse_portal_url;
 use crate::core::schedule::NightSchedule;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -287,8 +287,8 @@ impl Default for Config {
             portal_monitor_enabled: false,
             portal_auto_login_enabled: true,
             voucher_code_dpapi: String::new(),
-            portal_status_url: DEFAULT_STATUS_URL.into(),
-            portal_login_url: DEFAULT_LOGIN_URL.into(),
+            portal_status_url: String::new(),
+            portal_login_url: String::new(),
             net: RouterNet::default(),
         }
     }
@@ -340,13 +340,27 @@ impl Config {
     }
 
     /// URL portal wajib http:// sah (lihat core::portal).
-    /// Divalidasi walau monitor mati supaya field yang salah
-    /// ketik ketahuan saat Simpan, bukan saat logout pertama.
+    /// Default kosong (tidak ada portal bawaan): kosong hanya
+    /// sah selama pantau mati; field terisi tetap divalidasi
+    /// walau monitor mati supaya salah ketik ketahuan saat
+    /// Simpan, bukan saat logout pertama. Config lama yang
+    /// sudah terisi tidak diubah.
     pub fn validate_portal(&self) -> Result<(), String> {
-        parse_portal_url(&self.portal_status_url)
-            .map_err(|e| format!("URL status portal: {e}"))?;
-        parse_portal_url(&self.portal_login_url)
-            .map_err(|e| format!("URL login portal: {e}"))?;
+        for (label, url) in [
+            ("URL status portal", &self.portal_status_url),
+            ("URL login portal", &self.portal_login_url),
+        ] {
+            if url.trim().is_empty() {
+                if self.portal_monitor_enabled {
+                    return Err(format!(
+                        "{label} wajib diisi bila pantau portal aktif"
+                    ));
+                }
+            } else {
+                parse_portal_url(url)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            }
+        }
         Ok(())
     }
 
@@ -777,11 +791,19 @@ mod tests {
         assert!(!cfg.portal_monitor_enabled);
         assert!(cfg.portal_auto_login_enabled);
         assert!(cfg.voucher_code_dpapi.is_empty());
-        assert_eq!(cfg.portal_status_url, DEFAULT_STATUS_URL);
-        assert_eq!(cfg.portal_login_url, DEFAULT_LOGIN_URL);
+        assert!(cfg.portal_status_url.is_empty());
+        assert!(cfg.portal_login_url.is_empty());
         assert!(cfg.validate_portal().is_ok());
+        // Pantau aktif tanpa URL = wajib isi; config lama yang
+        // sudah terisi tetap sah dan tidak diubah.
+        let mut on = Config::default();
+        on.portal_monitor_enabled = true;
+        assert!(on.validate_portal().is_err());
+        on.portal_status_url = "http://portal.example/status".into();
+        on.portal_login_url = "http://portal.example/login".into();
+        assert!(on.validate_portal().is_ok());
         let mut bad = Config::default();
-        bad.portal_status_url = "https://rans.net/status".into();
+        bad.portal_status_url = "https://portal.example/status".into();
         assert!(bad.validate_portal().is_err());
     }
 

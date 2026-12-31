@@ -26,13 +26,13 @@ use crate::core::state::{
     start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS,
 };
 use crate::service::{Service, Snapshot};
-use crate::core::usage::UsageStore;
+use crate::core::usage::{LocalDate, UsageStore};
 use crate::core::watchdog::UpstreamNotification;
 use crate::win::{
     acquire_single_instance_retry, decrypt_voucher_code, encrypt_voucher_code,
     focus_existing_window, is_admin, local_date,
     local_timestamp, restart_as_admin_with_extra_arg, show_error_message_box,
-    show_info_message_box, spawn_tray, TrayEvent, TrayHandle,
+    spawn_tray, TrayEvent, TrayHandle,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -87,6 +87,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WINDOW_TITLE: &str = "Hotspot Repeater Rust";
 const CLASS_NAME: &str = "HotspotRepeaterMainWindow";
 const SETTINGS_CLASS_NAME: &str = "HotspotRepeaterSettingsWindow";
+const HISTORY_CLASS_NAME: &str = "HotspotRepeaterHistoryWindow";
 
 /// Worker/tray -> UI: ada snapshot/kejadian tray di channel.
 const WM_APP_WAKE: u32 = WM_APP + 10;
@@ -166,6 +167,16 @@ const IDC_PORTAL_MONITOR: i32 = 1055;
 const IDC_PORTAL_STATUS_URL: i32 = 1056;
 const IDC_PORTAL_LOGIN_URL: i32 = 1057;
 const IDC_PORTAL_AUTO_LOGIN: i32 = 1058;
+const IDC_HISTORY_CLOSE: i32 = 1059;
+const IDC_HISTORY_DEVICES: i32 = 1060;
+const IDC_HISTORY_DAILY: i32 = 1061;
+const IDC_HISTORY_RANGE_DAY: i32 = 1062;
+const IDC_HISTORY_RANGE_WEEK: i32 = 1063;
+const IDC_HISTORY_RANGE_MONTH: i32 = 1064;
+const IDC_HISTORY_RANGE_CUSTOM: i32 = 1065;
+const IDC_HISTORY_FROM: i32 = 1066;
+const IDC_HISTORY_TO: i32 = 1067;
+const IDC_HISTORY_APPLY: i32 = 1068;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -751,6 +762,20 @@ struct Controls {
     schedule_remove: HWND,
     schedule_list_label: HWND,
     schedule_list: HWND,
+    history_range_day: HWND,
+    history_range_week: HWND,
+    history_range_month: HWND,
+    history_range_custom: HWND,
+    history_from_label: HWND,
+    history_from: HWND,
+    history_to_label: HWND,
+    history_to: HWND,
+    history_apply: HWND,
+    history_devices_label: HWND,
+    history_devices_list: HWND,
+    history_daily_label: HWND,
+    history_daily_list: HWND,
+    history_close: HWND,
     footer: HWND,
 }
 
@@ -832,11 +857,25 @@ impl Controls {
             schedule_remove: n,
             schedule_list_label: n,
             schedule_list: n,
+            history_range_day: n,
+            history_range_week: n,
+            history_range_month: n,
+            history_range_custom: n,
+            history_from_label: n,
+            history_from: n,
+            history_to_label: n,
+            history_to: n,
+            history_apply: n,
+            history_devices_label: n,
+            history_devices_list: n,
+            history_daily_label: n,
+            history_daily_list: n,
+            history_close: n,
             footer: n,
         }
     }
 
-    fn all(&self) -> [HWND; 75] {
+    fn all(&self) -> [HWND; 89] {
         [
             self.heading,
             self.subtitle,
@@ -912,6 +951,20 @@ impl Controls {
             self.schedule_remove,
             self.schedule_list_label,
             self.schedule_list,
+            self.history_range_day,
+            self.history_range_week,
+            self.history_range_month,
+            self.history_range_custom,
+            self.history_from_label,
+            self.history_from,
+            self.history_to_label,
+            self.history_to,
+            self.history_apply,
+            self.history_devices_label,
+            self.history_devices_list,
+            self.history_daily_label,
+            self.history_daily_list,
+            self.history_close,
             self.footer,
         ]
     }
@@ -1006,6 +1059,10 @@ struct App {
     // Keadaan jendela native.
     hwnd: HWND,
     settings_hwnd: HWND,
+    history_hwnd: HWND,
+    /// Rentang dialog Riwayat: 0 Hari, 1 Minggu, 2 Bulan,
+    /// 3 Custom (tanggal Dari/Sampai).
+    history_range: i32,
     controls: Controls,
     controls_created: bool,
     dpi: u32,
@@ -1156,6 +1213,8 @@ impl App {
             destroy_posted: false,
             hwnd: null_hwnd(),
             settings_hwnd: null_hwnd(),
+            history_hwnd: null_hwnd(),
+            history_range: 1,
             controls: Controls::new(),
             controls_created: false,
             dpi: 96,
@@ -1408,22 +1467,76 @@ impl App {
         self.local_info = Some(self.t().saved.to_string());
     }
 
-    /// Tombol Riwayat: daftar pemakaian 7 hari terakhir dari
+    /// Tombol Riwayat: daftar pemakaian rentang terpilih dari
     /// SQLite (koneksi baca terpisah; WAL membuat ini tidak
     /// terhalang flush worker). Angka hari ini di sini adalah
     /// yang sudah ter-flush (maks 60 detik tertinggal dari
     /// kolom Hari ini di tabel, yang ikut menghitung pending).
     fn show_usage_history(&mut self) {
+        // Tanggal Custom default seminggu terakhir.
+        let today = local_date();
+        if get_text(self.controls.history_from).trim().is_empty() {
+            set_text(
+                self.controls.history_from,
+                &today.add_days(-6).to_string(),
+            );
+        }
+        if get_text(self.controls.history_to).trim().is_empty() {
+            set_text(self.controls.history_to, &today.to_string());
+        }
+        self.fill_usage_history();
+        let t = self.t();
+        set_text(
+            self.history_hwnd,
+            &format!("{} \u{2014} {}", t.history_title, WINDOW_TITLE),
+        );
+        self.layout_history();
+        unsafe {
+            let _ = ShowWindow(self.history_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.history_hwnd);
+        }
+        repaint_all(self.history_hwnd);
+    }
+
+    /// Isi tabel dialog Riwayat sesuai rentang terpilih:
+    /// Hari (hari ini), Minggu (7 hari), Bulan (30 hari),
+    /// Custom (tanggal Dari/Sampai inklusif, bisa melihat
+    /// hari kemarin-kemarin). Data per device digabung
+    /// berdasarkan nama (MAC acak berubah tetap satu baris).
+    fn fill_usage_history(&mut self) {
         let t = self.t();
         let decimal = match self.language {
             Language::Id => ',',
             Language::En => '.',
         };
         let today = local_date();
+        let (from, to) = match self.history_range {
+            0 => (today, today),
+            2 => (today.add_days(-29), today),
+            3 => {
+                let from = LocalDate::parse(
+                    get_text(self.controls.history_from).trim(),
+                );
+                let to = LocalDate::parse(
+                    get_text(self.controls.history_to).trim(),
+                );
+                match (from, to) {
+                    (Some(from), Some(to)) if from <= to => (from, to),
+                    _ => {
+                        show_error_message_box(
+                            t.history_title,
+                            t.history_date_invalid,
+                        );
+                        return;
+                    }
+                }
+            }
+            _ => (today.add_days(-6), today),
+        };
         let result = UsageStore::open(&self.paths.usage).and_then(|store| {
             Ok((
-                store.totals_since(today, 7)?,
-                store.history(today, 7)?,
+                store.totals_range(from, to)?,
+                store.history_range(from, to)?,
             ))
         });
         let (devices, daily) = match result {
@@ -1433,38 +1546,57 @@ impl App {
                 return;
             }
         };
+        let c = self.controls;
+        set_text(
+            c.history_devices_label,
+            &format!("{} {} \u{2013} {}", t.history_devices, from, to),
+        );
+        for list in [c.history_devices_list, c.history_daily_list] {
+            unsafe {
+                SendMessageW(list, LVM_DELETEALLITEMS, None, None);
+            }
+        }
         if devices.is_empty() {
-            show_info_message_box(t.history_title, t.history_empty);
-            return;
+            insert_list_row(
+                c.history_devices_list,
+                0,
+                &[t.history_empty.to_string(), String::new(), String::new(), String::new(), String::new()],
+            );
         }
-        let mut text = String::from(t.history_devices);
-        for d in &devices {
+        for (row, d) in devices.iter().enumerate() {
             let name = d.hostname.as_deref().unwrap_or(&d.mac);
-            text.push_str(&format!(
-                "\n{name} ({}): \u{2191} {} \u{2193} {} = {}",
-                d.mac,
-                format_bytes(d.upload_bytes, decimal),
-                format_bytes(d.download_bytes, decimal),
-                format_bytes(d.total_bytes(), decimal),
-            ));
+            insert_list_row(
+                c.history_devices_list,
+                row as i32,
+                &[
+                    name.to_string(),
+                    if d.macs.len() > 1 {
+                        format!("{} (+{})", d.mac, d.macs.len() - 1)
+                    } else {
+                        d.mac.clone()
+                    },
+                    format_bytes(d.upload_bytes, decimal),
+                    format_bytes(d.download_bytes, decimal),
+                    format_bytes(d.total_bytes(), decimal),
+                ],
+            );
         }
-        text.push_str(&format!("\n\n{}", t.history_daily));
-        // MessageBox bukan tabel: batasi baris harian supaya
-        // dialog tetap terbaca; total per perangkat di atas
-        // selalu lengkap untuk 7 hari.
-        for row in daily.iter().take(40) {
-            let name = row.hostname.as_deref().unwrap_or(&row.mac);
-            text.push_str(&format!(
-                "\n{} {name}: \u{2191} {} \u{2193} {}",
-                row.date,
-                format_bytes(row.upload_bytes, decimal),
-                format_bytes(row.download_bytes, decimal),
-            ));
+        for (row, r) in daily.iter().enumerate() {
+            let name = r.hostname.as_deref().unwrap_or(&r.mac);
+            insert_list_row(
+                c.history_daily_list,
+                row as i32,
+                &[
+                    r.date.to_string(),
+                    name.to_string(),
+                    format_bytes(r.upload_bytes, decimal),
+                    format_bytes(r.download_bytes, decimal),
+                    format_bytes(r.total_bytes(), decimal),
+                ],
+            );
         }
-        if daily.len() > 40 {
-            text.push_str(&format!("\n\u{2026} (+{})", daily.len() - 40));
-        }
-        show_info_message_box(t.history_title, &text);
+        self.layout_history();
+        repaint_all(self.history_hwnd);
     }
 
     fn save_config(&mut self) {
@@ -2030,6 +2162,7 @@ impl App {
         if self.tray.is_some() {
             unsafe {
                 let _ = ShowWindow(self.settings_hwnd, SW_HIDE);
+                let _ = ShowWindow(self.history_hwnd, SW_HIDE);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         } else {
@@ -2173,14 +2306,45 @@ fn clients_selected(hwnd: HWND) -> isize {
 fn set_client_columns(hwnd: HWND, t: &Strings) {
     // Upload/Download = sesi Start berjalan; Hari ini =
     // total tanggal lokal lintas sesi dari riwayat SQLite.
-    let headers: [(&str, bool); 6] = [
-        (t.col_name, false),
-        ("IP", false),
-        ("Upload", true),
-        ("Download", true),
-        (t.col_today, true),
-        (t.col_status, false),
-    ];
+    set_list_columns(
+        hwnd,
+        &[
+            (t.col_name, false),
+            ("IP", false),
+            ("Upload", true),
+            ("Download", true),
+            (t.col_today, true),
+            (t.col_status, false),
+        ],
+    );
+}
+
+/// Header kolom dialog Riwayat: per perangkat + per hari,
+/// angka rata kanan supaya lurus dibaca.
+fn set_history_columns(devices: HWND, daily: HWND, t: &Strings) {
+    set_list_columns(
+        devices,
+        &[
+            (t.history_col_device, false),
+            ("MAC", false),
+            ("Upload", true),
+            ("Download", true),
+            (t.history_col_total, true),
+        ],
+    );
+    set_list_columns(
+        daily,
+        &[
+            (t.history_col_date, false),
+            (t.history_col_device, false),
+            ("Upload", true),
+            ("Download", true),
+            (t.history_col_total, true),
+        ],
+    );
+}
+
+fn set_list_columns(hwnd: HWND, headers: &[(&str, bool)]) {
     for (i, (text, right)) in headers.iter().enumerate() {
         let mut text_w = wide(text);
         let mut col: LVCOLUMNW = unsafe { std::mem::zeroed() };
@@ -2225,6 +2389,10 @@ fn set_client_cell(hwnd: HWND, row: i32, col: i32, text: &str) {
 }
 
 fn insert_client_row(hwnd: HWND, row: i32, cells: &[String; 6]) {
+    insert_list_row(hwnd, row, cells);
+}
+
+fn insert_list_row(hwnd: HWND, row: i32, cells: &[String]) {
     let mut text_w = wide(&cells[0]);
     let mut item: LVITEMW = unsafe { std::mem::zeroed() };
     item.mask = LVIF_TEXT;
@@ -2281,6 +2449,32 @@ fn size_client_columns(hwnd: HWND, total_w: i32, dpi: u32) {
     }
 }
 
+/// Lebar kolom dialog Riwayat: nama perangkat menyerap sisa,
+/// MAC/tanggal + angka tetap.
+fn size_history_columns(devices: HWND, daily: HWND, total_w: i32, dpi: u32) {
+    let s = |v: i32| scale(v, dpi);
+    let mac = s(152);
+    let date = s(86);
+    let num = s(86);
+    let dev_name = (total_w - mac - num * 3 - s(4)).max(s(90));
+    let day_name = (total_w - date - num * 3 - s(4)).max(s(90));
+    for (hwnd, widths) in [
+        (devices, [dev_name, mac, num, num, num]),
+        (daily, [date, day_name, num, num, num]),
+    ] {
+        for (i, cx) in widths.iter().enumerate() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(*cx as isize)),
+                );
+            }
+        }
+    }
+}
+
 impl App {
     /// Buat satu kontrol anak. `style` adalah gabungan WS_* dan
     /// style kelas kontrol (ES_*/BS_*/CBS_*/LBS_*/SS_*).
@@ -2307,6 +2501,19 @@ impl App {
         font: HFONT,
     ) -> Result<HWND, String> {
         self.create_control_in(self.settings_hwnd, class, text, style, id, font)
+    }
+
+    /// Kontrol di dialog Riwayat (jendela terpisah berisi dua
+    /// tabel ListView: per perangkat + per hari).
+    fn create_history(
+        &self,
+        class: &str,
+        text: &str,
+        style: u32,
+        id: i32,
+        font: HFONT,
+    ) -> Result<HWND, String> {
+        self.create_control_in(self.history_hwnd, class, text, style, id, font)
     }
 
     fn create_control_in(
@@ -2479,6 +2686,73 @@ impl App {
         .map_err(|e| format!("CreateWindowExW dialog Pengaturan gagal: {e}"))
     }
 
+    /// Jendela dialog Riwayat: owned main, tersembunyi sampai
+    /// tombol Riwayat ditekan. Isi tabel diisi ulang tiap
+    /// dibuka (show_usage_history).
+    fn create_history_window(&mut self, owner: HWND) -> Result<HWND, String> {
+        let hmodule = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let hinstance = windows::Win32::Foundation::HINSTANCE(hmodule.0);
+        let class_name = wide(HISTORY_CLASS_NAME);
+        let icon = unsafe {
+            LoadIconW(Some(hinstance), PCWSTR(1usize as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        }
+        .unwrap_or(HICON(std::ptr::null_mut()));
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
+            .unwrap_or(HCURSOR(std::ptr::null_mut()));
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(history_wnd_proc),
+            hInstance: hinstance,
+            hIcon: icon,
+            hCursor: cursor,
+            hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            hIconSm: icon,
+            ..Default::default()
+        };
+        if unsafe { RegisterClassExW(&class) } == 0 {
+            let code = unsafe { GetLastError() }.0;
+            if code != 1410 {
+                return Err(format!(
+                    "RegisterClassExW dialog Riwayat gagal, kode Windows {code}"
+                ));
+            }
+        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale(770, self.dpi),
+            bottom: scale(560, self.dpi),
+        };
+        unsafe {
+            let _ =
+                AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), self.dpi);
+        }
+        let title = wide(&format!("{} \u{2014} {}", self.t().history_title, WINDOW_TITLE));
+        let app_ptr = self as *mut App as *const core::ffi::c_void;
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                120,
+                60,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                Some(owner),
+                None,
+                Some(hinstance),
+                Some(app_ptr),
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW dialog Riwayat gagal: {e}"))
+    }
+
     /// WM_CREATE: buat semua kontrol, isi nilai awal dari config,
     /// layout, timer jaring pengaman, lalu proses channel yang
     /// mungkin sudah terisi sebelum jendela ada.
@@ -2488,6 +2762,7 @@ impl App {
         self.dpi = if dpi == 0 { 96 } else { dpi };
         self.recreate_fonts();
         self.settings_hwnd = self.create_settings_window(hwnd)?;
+        self.history_hwnd = self.create_history_window(hwnd)?;
 
         let child = (WS_CHILD | WS_VISIBLE).0;
         let tab = WS_TABSTOP.0;
@@ -2831,6 +3106,62 @@ impl App {
             child | tab | vscroll | CBS_DROPDOWNLIST as u32
                 | CBS_HASSTRINGS as u32,
             IDC_SCHEDULE_LIST, f)?;
+        // Dialog Riwayat: dua tabel ListView report-mode,
+        // menggantikan MessageBox teks yang membungkus acak.
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            let _ = InitCommonControlsEx(&icc);
+        }
+        c.history_range_day = self.create_history(
+            "BUTTON", t.history_range_day, child | tab, IDC_HISTORY_RANGE_DAY, f)?;
+        c.history_range_week = self.create_history(
+            "BUTTON", t.history_range_week, child | tab, IDC_HISTORY_RANGE_WEEK, f)?;
+        c.history_range_month = self.create_history(
+            "BUTTON", t.history_range_month, child | tab, IDC_HISTORY_RANGE_MONTH, f)?;
+        c.history_range_custom = self.create_history(
+            "BUTTON", t.history_range_custom, child | tab, IDC_HISTORY_RANGE_CUSTOM, f)?;
+        c.history_from_label = self.create_history(
+            "STATIC", t.history_from, child | SS_NOPREFIX, -1, f)?;
+        c.history_from = self.create_history(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32,
+            IDC_HISTORY_FROM, f)?;
+        c.history_to_label = self.create_history(
+            "STATIC", t.history_to, child | SS_NOPREFIX, -1, f)?;
+        c.history_to = self.create_history(
+            "EDIT", "", child | tab | border | ES_AUTOHSCROLL as u32,
+            IDC_HISTORY_TO, f)?;
+        c.history_apply = self.create_history(
+            "BUTTON", t.schedule_set, child | tab, IDC_HISTORY_APPLY, f)?;
+        c.history_devices_label = self.create_history(
+            "STATIC", t.history_devices, child | SS_NOPREFIX, -1, f)?;
+        c.history_devices_list = self.create_history(
+            "SysListView32", "",
+            child | tab | border | vscroll | LVS_REPORT
+                | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            IDC_HISTORY_DEVICES, f)?;
+        c.history_daily_label = self.create_history(
+            "STATIC", t.history_daily, child | SS_NOPREFIX, -1, f)?;
+        c.history_daily_list = self.create_history(
+            "SysListView32", "",
+            child | tab | border | vscroll | LVS_REPORT
+                | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            IDC_HISTORY_DAILY, f)?;
+        for list in [c.history_devices_list, c.history_daily_list] {
+            unsafe {
+                SendMessageW(
+                    list,
+                    LVM_SETEXTENDEDLISTVIEWSTYLE,
+                    Some(WPARAM(LVS_EX_FULLROWSELECT as usize)),
+                    Some(LPARAM(LVS_EX_FULLROWSELECT as isize)),
+                );
+            }
+        }
+        set_history_columns(c.history_devices_list, c.history_daily_list, &t);
+        c.history_close = self.create_history(
+            "BUTTON", t.close, child | tab, IDC_HISTORY_CLOSE, f)?;
         self.controls = c;
         self.controls_created = true;
 
@@ -3810,6 +4141,67 @@ impl App {
         }
     }
 
+    /// Tata letak dialog Riwayat: label + tabel per perangkat,
+    /// label + tabel per hari, tombol Tutup kanan bawah. Tabel
+    /// per hari menyerap sisa tinggi.
+    fn layout_history(&mut self) {
+        if !self.controls_created || self.history_hwnd.0.is_null() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(self.history_hwnd, &mut rect) }.is_err() {
+            return;
+        }
+        let dpi = self.dpi;
+        let s = |v: i32| scale(v, dpi);
+        let c = self.controls;
+        let margin = s(12);
+        let x = margin;
+        let w = (rect.right - rect.left - margin * 2).max(s(200));
+        let client_h = rect.bottom - rect.top;
+        let mut y = s(12);
+        // Baris rentang ala GlassWire: Hari/Minggu/Bulan/Custom
+        // + tanggal Dari/Sampai untuk Custom.
+        let range_w = s(76);
+        let gap = s(6);
+        move_window(c.history_range_day, x, y, range_w, s(28), true);
+        move_window(c.history_range_week, x + (range_w + gap), y, range_w, s(28), true);
+        move_window(c.history_range_month, x + (range_w + gap) * 2, y, range_w, s(28), true);
+        move_window(c.history_range_custom, x + (range_w + gap) * 3, y, range_w, s(28), true);
+        let custom = self.history_range == 3;
+        let mut fx = x + (range_w + gap) * 4 + s(6);
+        move_window(c.history_from_label, fx, y + s(5), s(44), s(18), custom);
+        fx += s(46);
+        move_window(c.history_from, fx, y, s(92), s(28), custom);
+        fx += s(96);
+        move_window(c.history_to_label, fx, y + s(5), s(52), s(18), custom);
+        fx += s(54);
+        move_window(c.history_to, fx, y, s(92), s(28), custom);
+        fx += s(96);
+        move_window(c.history_apply, fx, y, s(76), s(28), custom);
+        y += s(28) + s(10);
+        move_window(c.history_devices_label, x, y, w, s(18), true);
+        y += s(18) + s(4);
+        let devices_h = s(150);
+        move_window(c.history_devices_list, x, y, w, devices_h, true);
+        y += devices_h + s(10);
+        move_window(c.history_daily_label, x, y, w, s(18), true);
+        y += s(18) + s(4);
+        let close_h = s(30);
+        let daily_h = (client_h - y - close_h - s(20)).max(s(60));
+        move_window(c.history_daily_list, x, y, w, daily_h, true);
+        y += daily_h + s(8);
+        move_window(
+            c.history_close,
+            x + w - s(110),
+            y,
+            s(110),
+            close_h,
+            true,
+        );
+        size_history_columns(c.history_devices_list, c.history_daily_list, w, dpi);
+    }
+
     /// Pasang ulang semua label GUI sesudah bahasa berubah, tanpa
     /// restart. Daftar upstream/klien dikosongkan cache-nya supaya
     /// refresh membangun ulang labelnya dalam bahasa baru.
@@ -3855,6 +4247,21 @@ impl App {
         self.schedule_label_shown.clear();
         set_text(c.qr_btn, t.qr_button);
         set_text(c.history_btn, t.history_button);
+        set_text(c.history_range_day, t.history_range_day);
+        set_text(c.history_range_week, t.history_range_week);
+        set_text(c.history_range_month, t.history_range_month);
+        set_text(c.history_range_custom, t.history_range_custom);
+        set_text(c.history_from_label, t.history_from);
+        set_text(c.history_to_label, t.history_to);
+        set_text(c.history_apply, t.schedule_set);
+        set_text(c.history_devices_label, t.history_devices);
+        set_text(c.history_daily_label, t.history_daily);
+        set_text(c.history_close, t.close);
+        set_history_columns(c.history_devices_list, c.history_daily_list, &t);
+        set_text(
+            self.history_hwnd,
+            &format!("{} \u{2014} {}", t.history_title, WINDOW_TITLE),
+        );
         set_text(c.footer, &self.footer_text());
         set_client_columns(c.clients, &t);
         self.upstream_labels.clear();
@@ -3871,9 +4278,11 @@ impl App {
         self.fill_dns_mode_combo();
         self.layout();
         self.layout_settings();
+        self.layout_history();
         self.refresh_ui();
         repaint_all(self.hwnd);
         repaint_all(self.settings_hwnd);
+        repaint_all(self.history_hwnd);
     }
 
     /// WM_COMMAND dari kontrol anak.
@@ -4075,6 +4484,27 @@ impl App {
                 show_qr_window(self.hwnd, &self.ssid, &self.passphrase, self.t().qr_title, self.dpi);
             }
             (IDC_HISTORY, BN_CLICKED) => self.show_usage_history(),
+            (IDC_HISTORY_RANGE_DAY, BN_CLICKED) => {
+                self.history_range = 0;
+                self.fill_usage_history();
+            }
+            (IDC_HISTORY_RANGE_WEEK, BN_CLICKED) => {
+                self.history_range = 1;
+                self.fill_usage_history();
+            }
+            (IDC_HISTORY_RANGE_MONTH, BN_CLICKED) => {
+                self.history_range = 2;
+                self.fill_usage_history();
+            }
+            (IDC_HISTORY_RANGE_CUSTOM, BN_CLICKED) => {
+                self.history_range = 3;
+                self.layout_history();
+                self.fill_usage_history();
+            }
+            (IDC_HISTORY_APPLY, BN_CLICKED) => self.fill_usage_history(),
+            (IDC_HISTORY_CLOSE, BN_CLICKED) => unsafe {
+                let _ = ShowWindow(self.history_hwnd, SW_HIDE);
+            },
             (IDC_ANTI_SLEEP, BN_CLICKED) => {
                 self.anti_sleep = is_checked(self.controls.anti_sleep);
                 self.sync_form_from_controls();
@@ -4216,6 +4646,57 @@ fn control_text_color(app: &App, id: i32) -> COLORREF {
 
 /// Wndproc dialog Pengaturan. App yang sama (userdata), tapi
 /// tutup hanya menyembunyikan dialog, tidak pernah keluar app.
+unsafe extern "system" fn history_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = lparam.0 as *const CREATESTRUCTW;
+        if !create.is_null() {
+            let app_ptr = unsafe { (*create).lpCreateParams };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            }
+        }
+        return LRESULT(1);
+    }
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if app_ptr == 0 {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let app = unsafe { &mut *(app_ptr as *mut App) };
+    match msg {
+        WM_CLOSE => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            app.layout_history();
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            let code = ((wparam.0 >> 16) & 0xffff) as u32;
+            if id != 1 && id != 2 {
+                app.on_command(id, code);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT);
+                LRESULT(GetSysColorBrush(COLOR_BTNFACE).0 as isize)
+            }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,

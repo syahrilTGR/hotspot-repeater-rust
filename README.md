@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.2.2-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.2.3-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -67,8 +67,10 @@ old hardware with old GPU drivers.
   1.1.1.3), or Custom. Filtered modes are never raced against the
   upstream/voucher DNS, so filtering cannot leak.
 - **Daily usage history (SQLite)** — per-device upload/download per
-  day, 90-day retention, "Today" column in the client table and a
-  7-day history view. Config is backed up in 5 rotating generations.
+  day, 365-day retention, "Today" column in the client table and a
+  history dialog with Day/Week/Month/Custom date ranges and
+  per-device and per-day tables (devices merged by name when
+  their randomized MAC changes). Config is backed up in 5 rotating generations.
 - **Upstream notifications** — tray balloon when the upstream drops
   and when it recovers (once per transition, flap-debounced), plus a
   separate notice if the watchdog schedules a reboot.
@@ -82,9 +84,8 @@ old hardware with old GPU drivers.
 - **Anti-sleep + WLAN power saving off** while the hotspot is active
   (both optional).
 - **Voucher portal monitor + auto login (MikroTik)** — the service
-  checks the portal status page every 60 s (default
-  `http://rans.net/status`, editable in Settings along with the login
-  URL). A logout is detected from the status page, notified in the
+  checks the portal status page every 60 s (status and login URLs
+  are filled in Settings; both fields are empty by default). A logout is detected from the status page, notified in the
   tray, and — with the separate **Auto login** toggle on — logged back
   in automatically (username = password = voucher code, CHAP MD5 when
   the portal sends a challenge, verified against the status page,
@@ -206,7 +207,7 @@ In `%ProgramData%\HotspotRepeater\` after `service install`
 |---|---|
 | `config.json` | SSID, password, upstream, language, mode, network settings, blacklist/pause lists, toggles. **Password is stored in plaintext** — see Security. |
 | `state.json` | Previous ICS sharing indexes to restore on Stop; survives restart/reboot. Do not edit or delete it while the hotspot runs. |
-| `usage.db` | SQLite daily per-device upload/download history (90-day retention). |
+| `usage.db` | SQLite daily per-device upload/download history (365-day retention). |
 | `hotspot.log` | Timestamped log of every start/stop/autostart/retry stage plus error stage/code. Rotates at 1 MB to `hotspot.log.old`. First file to check when something fails. |
 
 ## How it works

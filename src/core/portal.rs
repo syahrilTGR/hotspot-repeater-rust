@@ -5,8 +5,6 @@
 //! lapisan Windows/service. Kode voucher TIDAK pernah masuk
 //! log/repo: yang boleh tampil hanya [`mask_code`].
 
-pub const DEFAULT_STATUS_URL: &str = "http://rans.net/status";
-pub const DEFAULT_LOGIN_URL: &str = "http://rans.net/login";
 /// Jarak cek status portal. Logout voucher terdeteksi maks
 /// semenit; lebih rapat hanya membebani portal + radio tunggal.
 pub const PORTAL_CHECK_SECS: u64 = 60;
@@ -897,17 +895,17 @@ mod tests {
 
     #[test]
     fn url_parse_and_redirect() {
-        let url = parse_portal_url(DEFAULT_STATUS_URL).unwrap();
-        assert_eq!(url.host, "rans.net");
+        let url = parse_portal_url("http://portal.example/status").unwrap();
+        assert_eq!(url.host, "portal.example");
         assert_eq!(url.port, 80);
         assert_eq!(url.path, "/status");
-        assert_eq!(url.host_header(), "rans.net");
+        assert_eq!(url.host_header(), "portal.example");
         let url = parse_portal_url("http://10.10.0.1:8080/login?x=1").unwrap();
         assert_eq!(url.authority(), "10.10.0.1:8080");
-        assert!(parse_portal_url("https://rans.net/status").is_err());
-        assert!(parse_portal_url("http://user@rans.net/").is_err());
-        assert!(parse_portal_url("rans.net/status").is_err());
-        let base = parse_portal_url("http://rans.net/login").unwrap();
+        assert!(parse_portal_url("https://portal.example/status").is_err());
+        assert!(parse_portal_url("http://user@portal.example/").is_err());
+        assert!(parse_portal_url("portal.example/status").is_err());
+        let base = parse_portal_url("http://portal.example/login").unwrap();
         assert_eq!(
             resolve_redirect(&base, "/status").unwrap().path,
             "/status"
@@ -917,10 +915,10 @@ mod tests {
             "/status"
         );
         assert_eq!(
-            resolve_redirect(&base, "http://RANS.NET/status")
+            resolve_redirect(&base, "http://PORTAL.EXAMPLE/status")
                 .unwrap()
                 .host,
-            "RANS.NET"
+            "PORTAL.EXAMPLE"
         );
     }
 
