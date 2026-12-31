@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.7.0-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.7.1-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -253,7 +253,7 @@ Invoke-RestMethod http://127.0.0.1:47831/api/v1/status -Headers @{Authorization=
 
 | Method | Endpoint | Body / query | Returns |
 |---|---|---|---|
-| GET | `/api/v1/status` | — | health, radio/runtime, peers, clients, portal session + voucher time left |
+| GET | `/api/v1/status` | — | health, radio/runtime, peers, clients, portal session + voucher time left, `queue_tree_counters` (per-class call/game/browsing/YouTube/download packets + bytes passed and held, upload and download, cumulative since the Router runtime started) |
 | GET | `/api/v1/clients` | — | client table (name, IP, MAC, bytes, today, pause/blacklist/limit state) |
 | GET | `/api/v1/usage?days=7` | `days` 1–365 | per-device upload/download totals for the range |
 | GET | `/api/v1/history?days=7` | `days`, or `from`+`to` (`YYYY-MM-DD`) | per-device per-day rows |

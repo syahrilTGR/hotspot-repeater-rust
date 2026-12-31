@@ -15,7 +15,7 @@
 
 use super::clients::{format_mac, Client};
 use super::config::{BandwidthLimit, Config};
-use super::queuetree::QueueTree;
+use super::queuetree::{ClassCounter, QueueCounters, QueueTree, TrafficClass};
 use super::schedule::NightSchedule;
 use super::usage::{DailyUsage, DeviceUsageTotal};
 use super::ytlimit::YoutubeLimit;
@@ -351,6 +351,38 @@ pub fn safe_config_json(cfg: &Config) -> Value {
     })
 }
 
+fn class_counter_json(counter: &ClassCounter) -> Value {
+    json!({
+        "packets": counter.packets,
+        "bytes": counter.bytes,
+        "held_packets": counter.held_packets,
+        "held_bytes": counter.held_bytes,
+    })
+}
+
+/// Counter queue tree per kelas dua arah untuk status API:
+/// bukti klasifikasi + prioritas dari angka. Kumulatif
+/// sejak runtime Router mulai; `held_*` = paket/byte yang
+/// ditahan policer queue tree (0 saat queue tree mati,
+/// tapi paket lolos tetap terhitung per kelas).
+pub fn queue_counters_json(counters: &QueueCounters) -> Value {
+    let mut classes = serde_json::Map::new();
+    for class in TrafficClass::ALL {
+        let (up, down) = counters.class(class);
+        classes.insert(
+            class.name().to_string(),
+            json!({
+                "upload": class_counter_json(&up),
+                "download": class_counter_json(&down),
+            }),
+        );
+    }
+    json!({
+        "enabled": counters.enabled,
+        "classes": classes,
+    })
+}
+
 pub fn client_json(client: &Client) -> Value {
     json!({
         "ip": client.ip.to_string(),
@@ -472,6 +504,33 @@ mod tests {
         assert_eq!(route(&req("GET", "/api/v1/start", "")).unwrap_err().status, 405);
         assert_eq!(route(&req("GET", "/api/v1/tidak-ada", "")).unwrap_err().status, 404);
         assert!(route(&req("GET", "/api/v1/usage?days=9999", "")).is_err());
+    }
+
+    #[test]
+    fn queue_counters_json_per_class_both_directions() {
+        let mut counters = QueueCounters { enabled: true, ..Default::default() };
+        counters.upload[TrafficClass::Game.index()] = ClassCounter {
+            packets: 10,
+            bytes: 5000,
+            held_packets: 1,
+            held_bytes: 500,
+        };
+        counters.download[TrafficClass::Youtube.index()] = ClassCounter {
+            packets: 20,
+            bytes: 30000,
+            held_packets: 2,
+            held_bytes: 3000,
+        };
+        let value = queue_counters_json(&counters);
+        assert_eq!(value["enabled"], true);
+        for name in ["call", "game", "browsing", "youtube", "download"] {
+            assert!(value["classes"][name]["upload"]["bytes"].is_number(), "{name}");
+            assert!(value["classes"][name]["download"]["held_bytes"].is_number(), "{name}");
+        }
+        assert_eq!(value["classes"]["game"]["upload"]["bytes"], 5000);
+        assert_eq!(value["classes"]["game"]["upload"]["held_packets"], 1);
+        assert_eq!(value["classes"]["youtube"]["download"]["bytes"], 30000);
+        assert_eq!(value["classes"]["call"]["download"]["bytes"], 0);
     }
 
     #[test]

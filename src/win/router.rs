@@ -748,6 +748,11 @@ impl RouterRuntime {
         self.nat.lock().unwrap_or_else(|e| e.into_inner())
             .set_queue_tree(queue);
     }
+    /// Counter queue tree per kelas dua arah dari NAT hidup.
+    pub fn queue_counters(&self) -> crate::core::queuetree::QueueCounters {
+        self.nat.lock().unwrap_or_else(|e| e.into_inner())
+            .queue_counters()
+    }
     /// Normalisasi TTL SNAT ke 128 hidup (tanpa restart).
     pub fn set_ttl_normalize(&self, enabled: bool) {
         self.nat.lock().unwrap_or_else(|e| e.into_inner())

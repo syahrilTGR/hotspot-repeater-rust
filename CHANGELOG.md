@@ -4,6 +4,19 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-31
+
+### Added
+
+- Queue tree counters per traffic class in `GET /api/v1/status`
+  (`queue_tree_counters`): packets and bytes passed and held
+  (policer-dropped) for call, game, browsing, YouTube, and
+  downloads, separately for upload and download, cumulative since
+  the Router runtime started. Passed traffic is counted per class
+  even while the queue tree is off (held stays 0), so classification
+  is visible in numbers, not just config. The GUI status area shows
+  a one-line summary while the queue tree is on.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added

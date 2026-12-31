@@ -243,6 +243,48 @@ impl QueueTree {
     }
 }
 
+/// Counter kumulatif satu kelas satu arah sejak runtime
+/// mulai: paket/byte yang lolos queue tree dan yang
+/// ditahan (dibuang policer). Dihitung juga saat queue
+/// tree mati (semua lolos, ditahan 0) supaya klasifikasi
+/// trafik tetap terbukti dari angka, bukan cuma config.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClassCounter {
+    pub packets: u64,
+    pub bytes: u64,
+    pub held_packets: u64,
+    pub held_bytes: u64,
+}
+
+/// Counter queue tree dua arah untuk API status + GUI.
+/// Kumulatif sejak runtime Router mulai; ganti config
+/// queue tree tidak meresetnya.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueCounters {
+    pub enabled: bool,
+    pub upload: [ClassCounter; 5],
+    pub download: [ClassCounter; 5],
+}
+
+impl QueueCounters {
+    pub fn class(&self, class: TrafficClass) -> (ClassCounter, ClassCounter) {
+        (
+            self.upload[class.index()],
+            self.download[class.index()],
+        )
+    }
+    /// Total byte lolos + ditahan semua kelas dua arah.
+    pub fn total_held_bytes(&self) -> u64 {
+        self.upload
+            .iter()
+            .chain(self.download.iter())
+            .map(|c| c.held_bytes)
+            .sum()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Bucket {
     tokens: f64,
@@ -265,6 +307,7 @@ pub struct QueueTreeLimiter {
     config: QueueTree,
     parent: Option<Bucket>,
     classes: [Option<Bucket>; 5],
+    counters: [ClassCounter; 5],
 }
 
 impl Default for QueueTreeLimiter {
@@ -275,7 +318,18 @@ impl Default for QueueTreeLimiter {
 
 impl QueueTreeLimiter {
     pub fn new(config: QueueTree) -> Self {
-        Self { config, parent: None, classes: [None; 5] }
+        Self {
+            config,
+            parent: None,
+            classes: [None; 5],
+            counters: [ClassCounter::default(); 5],
+        }
+    }
+    pub fn counters(&self) -> [ClassCounter; 5] {
+        self.counters
+    }
+    pub fn enabled(&self) -> bool {
+        self.config.enabled
     }
     pub fn set_config(&mut self, config: QueueTree) {
         self.config = if config.validate().is_ok() {
@@ -298,6 +352,18 @@ impl QueueTreeLimiter {
     /// pinjaman di atas jaminan hanya dari surplus parent
     /// di atas cadangan kelas lebih tinggi.
     pub fn allow(&mut self, class: TrafficClass, len: usize, now: Instant) -> bool {
+        let allowed = self.allow_inner(class, len, now);
+        let counter = &mut self.counters[class.index()];
+        if allowed {
+            counter.packets += 1;
+            counter.bytes += len as u64;
+        } else {
+            counter.held_packets += 1;
+            counter.held_bytes += len as u64;
+        }
+        allowed
+    }
+    fn allow_inner(&mut self, class: TrafficClass, len: usize, now: Instant) -> bool {
         if !self.config.enabled {
             return true;
         }
@@ -431,6 +497,45 @@ mod tests {
             }
         }
         assert!(second >= 12000, "second={second}");
+    }
+
+    #[test]
+    fn counters_track_passed_and_held_per_class() {
+        // Mati: semua lolos terhitung, ditahan 0.
+        let mut off = QueueTreeLimiter::default();
+        let t0 = Instant::now();
+        assert!(off.allow(TrafficClass::Game, 500, t0));
+        assert!(off.allow(TrafficClass::Game, 300, t0));
+        let game = off.counters()[TrafficClass::Game.index()];
+        assert_eq!((game.packets, game.bytes), (2, 800));
+        assert_eq!((game.held_packets, game.held_bytes), (0, 0));
+        assert!(!off.enabled());
+
+        // Nyala: banjir unduhan sebagian ditahan, call lolos;
+        // counter per kelas terpisah dan tidak reset oleh
+        // set_config.
+        let mut q = QueueTreeLimiter::new(enabled(800));
+        let mut passed = 0u64;
+        let mut held = 0u64;
+        for _ in 0..200 {
+            if q.allow(TrafficClass::Download, 1500, t0) {
+                passed += 1;
+            } else {
+                held += 1;
+            }
+        }
+        assert!(passed > 0 && held > 0);
+        assert!(q.allow(TrafficClass::Call, 1500, t0));
+        let dl = q.counters()[TrafficClass::Download.index()];
+        assert_eq!(dl.packets, passed);
+        assert_eq!(dl.bytes, passed * 1500);
+        assert_eq!(dl.held_packets, held);
+        assert_eq!(dl.held_bytes, held * 1500);
+        let call = q.counters()[TrafficClass::Call.index()];
+        assert_eq!((call.packets, call.bytes, call.held_packets), (1, 1500, 0));
+        q.set_config(enabled(10000));
+        assert_eq!(q.counters()[TrafficClass::Download.index()], dl);
+        assert!(q.enabled());
     }
 
     #[test]

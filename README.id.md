@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.7.0-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.7.1-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -242,7 +242,10 @@ prompt elevated, ganti dengan `api rotate-token` (token lama langsung
 tidak berlaku, tanpa restart). Bila ACL folder data gagal dikunci,
 API fail-closed dan tidak start.
 
-Endpoint: `GET /status`, `/clients`, `/usage?days=7`,
+Endpoint: `GET /status` (termasuk `queue_tree_counters`: paket +
+byte lolos dan ditahan per kelas call/game/browsing/YouTube/unduhan,
+upload dan download, kumulatif sejak runtime Router mulai),
+`/clients`, `/usage?days=7`,
 `/history?days=7` (atau `from`+`to`), `/config` (tanpa passphrase
 hotspot dan tanpa kode voucher), serta `POST /start`, `/stop`,
 `/restart`, `/clients/pause`, `/clients/resume`,

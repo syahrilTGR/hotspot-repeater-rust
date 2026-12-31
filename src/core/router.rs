@@ -2,7 +2,7 @@
 //! Socket/WinDivert di lapisan Windows; logika paket di sini teruji Linux.
 use std::collections::{HashMap, HashSet};
 use crate::core::config::{BandwidthLimit, DnsMode, RouterNet};
-use crate::core::queuetree::{classify_port, QueueTree, QueueTreeLimiter, TrafficClass};
+use crate::core::queuetree::{classify_port, QueueCounters, QueueTree, QueueTreeLimiter, TrafficClass};
 use std::time::{Duration, Instant};
 use std::net::Ipv4Addr;
 
@@ -510,6 +510,16 @@ impl Nat {
     }
     #[cfg(test)]
     pub fn queue_tree(&self) -> QueueTree { self.queue_up.config() }
+    /// Counter queue tree per kelas dua arah (upload =
+    /// SNAT keluar, download = DNAT masuk), kumulatif
+    /// sejak runtime mulai.
+    pub fn queue_counters(&self) -> QueueCounters {
+        QueueCounters {
+            enabled: self.queue_up.enabled(),
+            upload: self.queue_up.counters(),
+            download: self.queue_down.counters(),
+        }
+    }
     /// Normalisasi TTL SNAT hidup (tanpa restart): paket
     /// klien berikutnya keluar dengan TTL 128, atau TTL asli
     /// klien bila dimatikan. DNAT tidak disentuh: TTL balasan

@@ -3987,6 +3987,37 @@ impl App {
             };
             status_lines.push(line);
         }
+        // Ringkasan counter queue tree per kelas (total dua
+        // arah + ditahan): bukti klasifikasi/prioritas di
+        // GUI, detail per arah ada di API status.
+        if self.snapshot.running && self.snapshot.queue_counters.enabled {
+            let counters = &self.snapshot.queue_counters;
+            let decimal = match self.language {
+                Language::Id => ',',
+                Language::En => '.',
+            };
+            let per_class: Vec<String> =
+                crate::core::queuetree::TrafficClass::ALL
+                    .iter()
+                    .map(|class| {
+                        let (up, down) = counters.class(*class);
+                        format!(
+                            "{} {}",
+                            class.name(),
+                            format_bytes(up.bytes + down.bytes, decimal)
+                        )
+                    })
+                    .collect();
+            status_lines.push(format!(
+                "Queue: {} · {} {}.",
+                per_class.join(" · "),
+                match self.language {
+                    Language::Id => "ditahan",
+                    Language::En => "held",
+                },
+                format_bytes(counters.total_held_bytes(), decimal)
+            ));
+        }
         if let Some((_, busy)) = self.busy {
             status_lines.push(busy.to_string());
         }

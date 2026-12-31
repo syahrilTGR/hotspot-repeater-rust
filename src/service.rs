@@ -38,7 +38,7 @@ use crate::core::control::{classify_health, Health};
 use crate::core::ytlimit::{
     sanitized_youtube_limits, YoutubeLimit, YtEvent, YtTracker,
 };
-use crate::core::queuetree::QueueTree;
+use crate::core::queuetree::{QueueCounters, QueueTree};
 use crate::core::service_mode::RuntimeOwner;
 use crate::core::state::{
     block_sync_action, corrupt_quarantine_path, decide_retry, hotspot_subnet, merge_old_ics,
@@ -126,6 +126,11 @@ pub struct Snapshot {
     /// status, sudah dikurangi waktu sejak cek terakhir
     /// (hitung mundur lokal antar cek 60 detik).
     pub portal_remaining_secs: Option<u64>,
+    /// Counter queue tree per kelas dua arah dari runtime
+    /// Router (kumulatif sejak runtime mulai). Default
+    /// nol/mati bila runtime tidak jalan atau service versi
+    /// lama belum mengirimnya.
+    pub queue_counters: QueueCounters,
 }
 
 /// Batas antrean notifikasi tray yang menunggu GUI. Service
@@ -3655,6 +3660,11 @@ impl Service {
             },
             recovering: self.orphan_recovery_pending,
             runtime_alive: self.router.as_ref().map(|r| r.alive()).unwrap_or(false),
+            queue_counters: self
+                .router
+                .as_ref()
+                .map(|r| r.queue_counters())
+                .unwrap_or_default(),
         }
     }
 
@@ -3696,6 +3706,7 @@ impl Service {
                 "logged_in": snap.portal_logged_in,
                 "remaining_secs": snap.portal_remaining_secs,
             },
+            "queue_tree_counters": crate::core::api::queue_counters_json(&snap.queue_counters),
             "last_error": snap.last_error,
         })
     }
