@@ -8,7 +8,8 @@
 //! diinisialisasi di thread pemanggil.
 
 use crate::core::clients::{
-    filter_stale_foreign_clients, format_mac, new_client_macs, parse_mac, Client,
+    filter_stale_foreign_clients, format_mac, mark_connected, new_client_macs, parse_mac,
+    Client,
     Ipv4Subnet,
 };
 use crate::core::config::{
@@ -3385,11 +3386,16 @@ impl Service {
             Vec::new()
         });
         let status = self.wlan.status_info();
-        let (hotspot_state, active_ssid, peers) = match &status {
-            Ok(st) => (Some(st.state), st.ssid.clone(), st.peers),
+        let (hotspot_state, active_ssid, peers, peer_macs) = match &status {
+            Ok(st) => (
+                Some(st.state),
+                st.ssid.clone(),
+                st.peers,
+                st.peer_macs.clone(),
+            ),
             Err(e) => {
                 self.log(&format!("refresh: status hotspot gagal: {e}"));
-                (None, String::new(), 0)
+                (None, String::new(), 0, Vec::new())
             }
         };
         // Verifikasi state tersimpan (launch pertama / adopsi state
@@ -3463,7 +3469,7 @@ impl Service {
                     c.download_bytes = down;
                 } else {
                     clients.push(Client {
-                        ip, mac, hostname,
+                        ip, mac, hostname, connected: false,
                         upload_bytes: up, download_bytes: down,
                         today_upload_bytes: 0, today_download_bytes: 0,
                         blacklisted: false, paused: false,
@@ -3532,6 +3538,7 @@ impl Service {
                     ip: std::net::Ipv4Addr::UNSPECIFIED,
                     mac: *mac,
                     hostname: None,
+                    connected: false,
                     upload_bytes: 0,
                     download_bytes: 0,
                     today_upload_bytes: 0,
@@ -3583,6 +3590,10 @@ impl Service {
                 }
             }
         }
+        // Hanya peer radio aktif yang connected; lease DHCP
+        // lama device mati tetap di snapshot/API sebagai
+        // lease_only, tabel GUI menyembunyikannya.
+        mark_connected(&mut clients, &peer_macs);
         self.fill_today_usage(&mut clients);
         clients.sort_by_key(|c| c.ip);
         // Deteksi klien baru untuk notifikasi tray: snapshot
@@ -3591,7 +3602,7 @@ impl Service {
         let new_clients = match &mut self.known_client_macs {
             None => {
                 self.known_client_macs = Some(
-                    clients.iter().filter(|c| !c.ip.is_unspecified())
+                    clients.iter().filter(|c| c.connected && !c.ip.is_unspecified())
                         .map(|c| c.mac).collect());
                 Vec::new()
             }
@@ -3725,8 +3736,11 @@ impl Service {
 
     pub fn api_clients_json(&mut self) -> serde_json::Value {
         let snap = self.snapshot_tick();
+        let connected = snap.clients.iter().filter(|c| c.connected).count();
         serde_json::json!({
             "ok": true,
+            "connected_count": connected,
+            "lease_only_count": snap.clients.len() - connected,
             "clients": snap.clients.iter().map(crate::core::api::client_json).collect::<Vec<_>>(),
         })
     }

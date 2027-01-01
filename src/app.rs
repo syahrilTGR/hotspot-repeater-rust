@@ -14,7 +14,9 @@
 //! jeda ICS), UI tidak boleh ikut membeku karenanya. Worker dan
 //! tray membangunkan UI dengan `PostMessageW(WM_APP_WAKE)`.
 
-use crate::core::config::{BandwidthLimit, Config, DnsMode, Language, Mode, RouterNet};
+use crate::core::config::{
+    external_config_changes, BandwidthLimit, Config, DnsMode, Language, Mode, RouterNet,
+};
 use crate::core::control::{ControlRequest, ControlResponse};
 use crate::core::clients::{format_bytes, format_mac, parse_mac};
 use crate::core::schedule::{
@@ -26,7 +28,8 @@ use crate::core::portal::{voucher_code_mask, voucher_field_replacement};
 use crate::core::queuetree::QueueTree;
 use crate::core::ytlimit::YoutubeLimit;
 use crate::core::state::{
-    start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS, UPSTREAM_CHECK_SECS,
+    message_time_label, start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS,
+    UPSTREAM_CHECK_SECS,
 };
 use crate::service::{Service, Snapshot};
 use crate::core::usage::{LocalDate, UsageStore};
@@ -69,7 +72,7 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
@@ -107,6 +110,7 @@ const TIMER_ID: usize = 1;
 // feature tambahan (Win32_UI_Controls / SystemServices); nilainya
 // dari winuser.h.
 const SS_NOPREFIX: u32 = 0x0000_0080;
+const SS_RIGHT: u32 = 0x0000_0002;
 const SS_ETCHEDHORZ: u32 = 0x0000_0010;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_SETSEL: u32 = 0x00B1;
@@ -201,6 +205,7 @@ const IDC_QUEUE_SHARE_GAME: i32 = 1082;
 const IDC_QUEUE_SHARE_BROWSE: i32 = 1083;
 const IDC_QUEUE_SHARE_YT: i32 = 1084;
 const IDC_QUEUE_SHARE_DL: i32 = 1085;
+const IDC_MESSAGE_TIME: i32 = 1086;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -731,6 +736,7 @@ struct Controls {
     restart: HWND,
     status: HWND,
     message: HWND,
+    message_time: HWND,
     separator_form: HWND,
     ssid_label: HWND,
     ssid: HWND,
@@ -842,6 +848,7 @@ impl Controls {
             restart: n,
             status: n,
             message: n,
+            message_time: n,
             separator_form: n,
             ssid_label: n,
             ssid: n,
@@ -943,7 +950,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 105] {
+    fn all(&self) -> [HWND; 106] {
         [
             self.heading,
             self.subtitle,
@@ -952,6 +959,7 @@ impl Controls {
             self.restart,
             self.status,
             self.message,
+            self.message_time,
             self.separator_form,
             self.ssid_label,
             self.ssid,
@@ -1124,6 +1132,11 @@ struct App {
     local_error: Option<String>,
     local_info: Option<String>,
     snapshot: Snapshot,
+    /// Bacaan config terakhir yang sudah diadopsi GUI;
+    /// polling snapshot membandingkan file config service
+    /// terhadap ini supaya perubahan eksternal (API lokal)
+    /// tampil real-time tanpa menimpa edit lokal belum simpan.
+    last_service_config: Config,
     have_snapshot: bool,
     /// Pemulihan orphan otomatis berjalan/menunggu retry:
     /// Start/Stop terkunci sampai snapshot menyatakan selesai.
@@ -1172,6 +1185,10 @@ struct App {
     clients_shown: Vec<[String; 6]>,
     status_shown: String,
     message_shown: String,
+    /// Keterangan waktu pesan log homepage yang sedang tampil
+    /// (di kanan field pesan); diperbarui hanya saat isi pesan
+    /// berubah, jadi menunjukkan kapan log itu terjadi.
+    message_time_shown: String,
     message_color: COLORREF,
     validation_shown: String,
     clients_label_shown: String,
@@ -1250,6 +1267,7 @@ impl App {
                 .unwrap_or_default()
         };
         let voucher_code = voucher_code_mask.clone();
+        let last_service_config = cfg.sanitized_for_polling();
         Self {
             // Service memiliki auto-start boot; GUI klien yang
             // dibuka task logon tidak menyalakan hotspot sendiri
@@ -1302,6 +1320,7 @@ impl App {
                 is_admin: is_admin(),
                 ..Snapshot::default()
             },
+            last_service_config,
             have_snapshot: false,
             recovering: false,
             busy: None,
@@ -1332,6 +1351,7 @@ impl App {
             clients_shown: Vec::new(),
             status_shown: String::new(),
             message_shown: String::new(),
+            message_time_shown: String::new(),
             message_color: COLORREF(0),
             validation_shown: String::new(),
             clients_label_shown: String::new(),
@@ -1486,6 +1506,237 @@ impl App {
                 Some(WPARAM(sel)),
                 None,
             );
+        }
+    }
+
+
+    /// Adopsi perubahan config dari luar GUI (API lokal /
+    /// proses lain) yang menulis file config service. Dipanggil
+    /// tiap snapshot polling (5 detik) dan saat buka dari tray,
+    /// jadi GUI real-time tanpa tutup-buka. Hanya kelompok yang
+    /// berubah sejak bacaan terakhir yang diadopsi; kelompok
+    /// yang kontrolnya sedang fokus (user mengetik) dilewati
+    /// dan dicoba lagi polling berikutnya, edit tidak tertimpa.
+    fn adopt_external_config(&mut self) {
+        if !self.controls_created {
+            return;
+        }
+        let Ok(cfg) = Config::load(&self.paths.config) else {
+            return;
+        };
+        let cfg = cfg.sanitized_for_polling();
+        if cfg == self.last_service_config {
+            return;
+        }
+        let old = self.last_service_config.clone();
+        let changes = external_config_changes(&old, &cfg);
+        let mut new_last = cfg.clone();
+        let c = self.controls;
+        let focused = |hwnds: &[HWND]| {
+            let focus = unsafe { GetFocus() };
+            !focus.0.is_null() && hwnds.contains(&focus)
+        };
+        let mut language_changed = false;
+        {
+            let _guard = UpdateGuard::new();
+            if changes.youtube_limits {
+                if focused(&[c.yt_enabled, c.yt_session, c.yt_break, c.yt_daily]) {
+                    new_last.youtube_limits = old.youtube_limits.clone();
+                } else {
+                    self.youtube_limits = cfg.youtube_limits.clone();
+                    if let Some(target) = self.schedule_target.clone() {
+                        self.load_yt_editor(&target);
+                    }
+                }
+            }
+            if changes.night_schedules {
+                if focused(&[
+                    c.schedule_enabled,
+                    c.schedule_start,
+                    c.schedule_end,
+                ]) {
+                    new_last.night_schedules = old.night_schedules.clone();
+                } else {
+                    self.night_schedules = cfg.night_schedules.clone();
+                    self.schedule_list_labels.clear();
+                    if let Some(target) = self.schedule_target.clone() {
+                        let entry = self
+                            .night_schedules
+                            .iter()
+                            .find(|e| same_schedule_mac(&e.mac, &target));
+                        match entry {
+                            Some(entry) => {
+                                set_checked(c.schedule_enabled, entry.enabled);
+                                set_text(c.schedule_start, &entry.start.clone());
+                                set_text(c.schedule_end, &entry.end.clone());
+                            }
+                            None => {
+                                set_checked(c.schedule_enabled, false);
+                                set_text(c.schedule_start, DEFAULT_NIGHT_START);
+                                set_text(c.schedule_end, DEFAULT_NIGHT_END);
+                            }
+                        }
+                    }
+                }
+            }
+            if changes.queue_tree {
+                if focused(&[
+                    c.queue_tree,
+                    c.queue_total,
+                    c.queue_share_call,
+                    c.queue_share_game,
+                    c.queue_share_browse,
+                    c.queue_share_yt,
+                    c.queue_share_dl,
+                ]) {
+                    new_last.queue_tree = old.queue_tree;
+                } else {
+                    self.queue_tree = cfg.queue_tree;
+                    set_checked(c.queue_tree, self.queue_tree.enabled);
+                    set_text(c.queue_total, &self.queue_tree.total_kbps.to_string());
+                    for (hwnd, v) in [
+                        (c.queue_share_call, self.queue_tree.call_share_pct),
+                        (c.queue_share_game, self.queue_tree.game_share_pct),
+                        (c.queue_share_browse, self.queue_tree.browsing_share_pct),
+                        (c.queue_share_yt, self.queue_tree.youtube_share_pct),
+                        (c.queue_share_dl, self.queue_tree.download_share_pct),
+                    ] {
+                        set_text(hwnd, &v.to_string());
+                    }
+                }
+            }
+            if changes.bandwidth {
+                if focused(&[c.bandwidth_per_client, c.bandwidth_total, c.auto_fair]) {
+                    new_last.bandwidth_per_client_kbps = old.bandwidth_per_client_kbps;
+                    new_last.bandwidth_total_kbps = old.bandwidth_total_kbps;
+                    new_last.bandwidth_auto_fair = old.bandwidth_auto_fair;
+                } else {
+                    self.bandwidth_per_client_kbps = cfg.bandwidth_per_client_kbps;
+                    self.bandwidth_total_kbps = cfg.bandwidth_total_kbps;
+                    self.bandwidth_auto_fair = cfg.bandwidth_auto_fair;
+                    set_text(
+                        c.bandwidth_per_client,
+                        &self.bandwidth_per_client_kbps.to_string(),
+                    );
+                    set_text(c.bandwidth_total, &self.bandwidth_total_kbps.to_string());
+                    set_checked(c.auto_fair, self.bandwidth_auto_fair);
+                }
+            }
+            if changes.portal {
+                if focused(&[
+                    c.portal_monitor,
+                    c.portal_auto_login,
+                    c.portal_status_url,
+                    c.portal_login_url,
+                ]) {
+                    new_last.portal_monitor_enabled = old.portal_monitor_enabled;
+                    new_last.portal_auto_login_enabled = old.portal_auto_login_enabled;
+                    new_last.portal_status_url = old.portal_status_url.clone();
+                    new_last.portal_login_url = old.portal_login_url.clone();
+                } else {
+                    self.portal_monitor_enabled = cfg.portal_monitor_enabled;
+                    self.portal_auto_login_enabled = cfg.portal_auto_login_enabled;
+                    self.portal_status_url = cfg.portal_status_url.clone();
+                    self.portal_login_url = cfg.portal_login_url.clone();
+                    set_checked(c.portal_monitor, self.portal_monitor_enabled);
+                    set_checked(c.portal_auto_login, self.portal_auto_login_enabled);
+                    set_text(c.portal_status_url, &self.portal_status_url.clone());
+                    set_text(c.portal_login_url, &self.portal_login_url.clone());
+                }
+            }
+            if changes.network {
+                if focused(&[c.gateway, c.pool_start, c.pool_end, c.lease, c.dns, c.dns_mode, c.upstream]) {
+                    new_last.net = old.net.clone();
+                    new_last.dns_mode = old.dns_mode;
+                    new_last.upstream_adapter = old.upstream_adapter.clone();
+                    new_last.mode = old.mode;
+                } else {
+                    self.net = cfg.net.clone();
+                    self.dns_mode = cfg.effective_dns_mode();
+                    self.custom_dns = if cfg.net.dns != cfg.net.gateway {
+                        cfg.net.dns.clone()
+                    } else {
+                        String::new()
+                    };
+                    self.upstream_name = cfg.upstream_adapter.clone();
+                    self.mode = cfg.mode;
+                    set_text(c.gateway, &self.net.gateway.clone());
+                    set_text(c.pool_start, &self.net.pool_start.clone());
+                    set_text(c.pool_end, &self.net.pool_end.clone());
+                    set_text(c.lease, &(self.net.lease_secs / 3600).to_string());
+                    set_text(c.dns, &self.custom_dns.clone());
+                    self.upstream_labels.clear();
+                }
+            }
+            if changes.identity {
+                if focused(&[c.ssid, c.language]) {
+                    new_last.ssid = old.ssid.clone();
+                    new_last.language = old.language;
+                } else {
+                    self.ssid = cfg.ssid.clone();
+                    set_text(c.ssid, &self.ssid.clone());
+                    if self.language != cfg.language {
+                        self.language = cfg.language;
+                        language_changed = true;
+                        unsafe {
+                            SendMessageW(
+                                c.language,
+                                CB_SETCURSEL,
+                                Some(WPARAM(match self.language {
+                                    Language::Id => 0,
+                                    Language::En => 1,
+                                })),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            if changes.toggles {
+                if focused(&[
+                    c.anti_sleep,
+                    c.wlan_ps,
+                    c.notify,
+                    c.notify_upstream,
+                    c.auto_reboot,
+                    c.auto_start,
+                    c.ttl_normalize,
+                ]) {
+                    new_last.anti_sleep = old.anti_sleep;
+                    new_last.wlan_power_saving_off = old.wlan_power_saving_off;
+                    new_last.notify_new_client = old.notify_new_client;
+                    new_last.notify_upstream = old.notify_upstream;
+                    new_last.auto_reboot = old.auto_reboot;
+                    new_last.auto_start_hotspot = old.auto_start_hotspot;
+                    new_last.ttl_normalize = old.ttl_normalize;
+                } else {
+                    self.anti_sleep = cfg.anti_sleep;
+                    self.wlan_power_saving_off = cfg.wlan_power_saving_off;
+                    self.notify_new_client = cfg.notify_new_client;
+                    self.notify_upstream = cfg.notify_upstream;
+                    self.auto_reboot = cfg.auto_reboot;
+                    self.auto_start_hotspot = cfg.auto_start_hotspot;
+                    self.ttl_normalize = cfg.ttl_normalize;
+                    set_checked(c.anti_sleep, self.anti_sleep);
+                    set_checked(c.wlan_ps, self.wlan_power_saving_off);
+                    set_checked(c.notify, self.notify_new_client);
+                    set_checked(c.notify_upstream, self.notify_upstream);
+                    set_checked(c.auto_reboot, self.auto_reboot);
+                    set_checked(c.auto_start, self.auto_start_hotspot);
+                    set_checked(c.ttl_normalize, self.ttl_normalize);
+                }
+            }
+            if changes.lists {
+                self.blacklist = cfg.blacklist.clone();
+                self.paused = cfg.paused.clone();
+            }
+        }
+        self.last_service_config = new_last;
+        if changes.network {
+            self.fill_dns_mode_combo();
+        }
+        if language_changed {
+            self.apply_language();
         }
     }
 
@@ -1839,6 +2090,7 @@ impl App {
             // (simpan ProgramData + terapkan hidup) supaya tidak
             // split-brain dengan file yang dibaca service.
             // Worker legacy cukup menerapkan hidupnya.
+            self.last_service_config = cfg.sanitized_for_polling();
             let _ = self.cmd_tx.send(Command::ApplyConfig(cfg));
         }
     }
@@ -2196,7 +2448,14 @@ impl App {
 
     fn handle_tray(&mut self, event: TrayEvent) {
         match event {
-            TrayEvent::Open => self.show_window(),
+            TrayEvent::Open => {
+                // Buka dari tray: config bisa berubah lewat API
+                // selagi jendela tersembunyi; adopsi dulu supaya
+                // yang tampil bukan nilai basi.
+                self.adopt_external_config();
+                self.show_window();
+                self.refresh_ui();
+            }
             TrayEvent::Start => self.request_start(),
             TrayEvent::Stop => {
                 if self.worker_failed {
@@ -2347,6 +2606,7 @@ impl App {
                             }
                         }
                     }
+                    self.adopt_external_config();
                     let first = !self.have_snapshot;
                     self.have_snapshot = true;
                     self.recovering = snapshot.recovering;
@@ -2858,7 +3118,7 @@ impl App {
                 );
             }
         }
-        for hwnd in [c.subtitle, c.footer, c.dns_note] {
+        for hwnd in [c.subtitle, c.footer, c.dns_note, c.message_time] {
             unsafe {
                 SendMessageW(
                     hwnd,
@@ -2870,7 +3130,7 @@ impl App {
         }
         for hwnd in c.all() {
             if hwnd != c.heading && hwnd != c.subtitle && hwnd != c.footer
-                && hwnd != c.dns_note
+                && hwnd != c.dns_note && hwnd != c.message_time
             {
                 unsafe {
                     SendMessageW(
@@ -3097,6 +3357,13 @@ impl App {
                 | ES_WANTRETURN as u32,
             IDC_MESSAGE,
             f,
+        )?;
+        c.message_time = self.create_control(
+            "STATIC",
+            "",
+            child | SS_NOPREFIX | SS_RIGHT,
+            IDC_MESSAGE_TIME,
+            self.font_small,
         )?;
         c.separator_form = self.create_setting(
             "STATIC",
@@ -3634,7 +3901,25 @@ impl App {
             .max(s(15));
         move_window(c.status, x, y, w, status_h, true);
         y += status_h + s(4);
-        move_window(c.message, x, y, w, s(42), true);
+        // Keterangan waktu di kanan field log: kolom sempit
+        // tanggal/jam dua baris, field pesan menyerap sisanya.
+        let message_time_w = s(76);
+        move_window(
+            c.message,
+            x,
+            y,
+            (w - message_time_w - s(8)).max(s(120)),
+            s(42),
+            true,
+        );
+        move_window(
+            c.message_time,
+            x + w - message_time_w,
+            y + s(4),
+            message_time_w,
+            s(34),
+            true,
+        );
         y += s(42) + s(8);
 
         let button_w = s(100);
@@ -4074,6 +4359,18 @@ impl App {
     /// Tampilkan keadaan terkini ke kontrol. Teks hanya ditulis
     /// ulang bila berubah; form edit tidak pernah ditimpa di sini
     /// (ketikan user adalah sumber kebenaran).
+    /// Klien yang tampil di tabel: hanya peer radio aktif.
+    /// Lease lama device mati disembunyikan (API tetap
+    /// menampilkannya sebagai lease_only).
+    fn visible_clients(&self) -> Vec<crate::core::clients::Client> {
+        self.snapshot
+            .clients
+            .iter()
+            .filter(|client| client.connected)
+            .cloned()
+            .collect()
+    }
+
     fn refresh_ui(&mut self) {
         if !self.controls_created {
             return;
@@ -4186,6 +4483,21 @@ impl App {
         } else {
             format!("{message_text}\r\n{validation}")
         };
+        if message_text != self.message_shown {
+            // Isi log berubah = kejadian baru; keterangan waktu
+            // di kanan field menunjukkan kapan itu terjadi.
+            // Pesan kosong mengosongkan keterangan juga.
+            let label = if message_text.is_empty() {
+                String::new()
+            } else {
+                message_time_label(&local_timestamp())
+            };
+            set_text_if_changed(
+                c.message_time,
+                &mut self.message_time_shown,
+                &label,
+            );
+        }
         set_text_if_changed(c.message, &mut self.message_shown, &message_text);
         let form_valid = validation.is_empty();
         set_text_if_changed(c.validation, &mut self.validation_shown, &validation);
@@ -4282,7 +4594,8 @@ impl App {
 
         // Daftar klien: nama perangkat (hostname DHCP) atau MAC,
         // IP, total upload/download NAT, tanda blacklist.
-        let clients_label = format!("{}: {}", self.t().clients_label, self.snapshot.clients.len());
+        let visible_clients = self.visible_clients();
+        let clients_label = format!("{}: {}", self.t().clients_label, visible_clients.len());
         set_text_if_changed(
             c.clients_label,
             &mut self.clients_label_shown,
@@ -4291,9 +4604,7 @@ impl App {
         let decimal = match self.language { Language::Id => ',', Language::En => '.' };
         // Baris tabel: kolom nama/IP/upload/download/status lurus
         // masing-masing (ListView report-mode).
-        let mut client_rows: Vec<[String; 6]> = self
-            .snapshot
-            .clients
+        let mut client_rows: Vec<[String; 6]> = visible_clients
             .iter()
             .map(|client| {
                 [
@@ -4384,7 +4695,7 @@ impl App {
                 for (row, cells) in client_rows.iter().enumerate() {
                     insert_client_row(c.clients, row as i32, cells);
                 }
-                if prev_sel >= 0 && (prev_sel as usize) < self.snapshot.clients.len() {
+                if prev_sel >= 0 && (prev_sel as usize) < visible_clients.len() {
                     select_client_row(c.clients, prev_sel as i32);
                 }
             }
@@ -4393,7 +4704,7 @@ impl App {
         // Label tombol mengikuti klien terpilih.
         let sel = clients_selected(c.clients);
         let selected = if sel >= 0 {
-            self.snapshot.clients.get(sel as usize)
+            visible_clients.get(sel as usize)
         } else {
             None
         };
@@ -4834,7 +5145,7 @@ impl App {
             (IDC_BLACKLIST, BN_CLICKED) => {
                 let sel = clients_selected(self.controls.clients);
                 if sel >= 0 {
-                    if let Some(client) = self.snapshot.clients.get(sel as usize) {
+                    if let Some(client) = self.visible_clients().get(sel as usize) {
                         let mac = format_mac(client.mac);
                         if client.blacklisted {
                             self.blacklist.retain(|m| m != &mac);
@@ -4853,7 +5164,7 @@ impl App {
             (IDC_PAUSE, BN_CLICKED) => {
                 let sel = clients_selected(self.controls.clients);
                 if sel >= 0 {
-                    if let Some(client) = self.snapshot.clients.get(sel as usize) {
+                    if let Some(client) = self.visible_clients().get(sel as usize) {
                         let mac = format_mac(client.mac);
                         if client.paused {
                             self.paused.retain(|m| m != &mac);

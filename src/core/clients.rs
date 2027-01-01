@@ -73,6 +73,13 @@ pub struct Client {
     pub ip: Ipv4Addr,
     pub mac: [u8; 6],
     pub hostname: Option<String>,
+    /// Peer radio Hosted Network aktif saat snapshot diambil.
+    /// False = lease DHCP/ARP lama device yang sudah mati/
+    /// pergi; tabel GUI menyembunyikannya, API menandainya
+    /// lease_only. Default true untuk snapshot service lama
+    /// yang belum mengirim field ini.
+    #[serde(default = "default_connected")]
+    pub connected: bool,
     /// Byte upload (klien -> internet) terhitung NAT SNAT.
     pub upload_bytes: u64,
     /// Byte download (internet -> klien) terhitung NAT DNAT.
@@ -104,12 +111,24 @@ pub struct Client {
     pub youtube_used_today_minutes: Option<u64>,
 }
 
+fn default_connected() -> bool {
+    true
+}
+
+/// Tandai klien yang MAC-nya peer radio aktif. Murni.
+pub fn mark_connected(clients: &mut [Client], peer_macs: &[[u8; 6]]) {
+    for client in clients.iter_mut() {
+        client.connected = peer_macs.contains(&client.mac);
+    }
+}
+
 impl Default for Client {
     fn default() -> Self {
         Self {
             ip: Ipv4Addr::UNSPECIFIED,
             mac: [0; 6],
             hostname: None,
+            connected: true,
             upload_bytes: 0,
             download_bytes: 0,
             today_upload_bytes: 0,
@@ -172,7 +191,7 @@ pub fn parse_arp_entries(raw: &[(u32, [u8; 6], u32)], subnet: Ipv4Subnet) -> Vec
             {
                 return None;
             }
-            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None })
+            Some(Client { ip, mac, hostname: None, connected: false, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None })
         })
         .collect();
     clients.sort_by_key(|c| c.ip);
@@ -212,7 +231,7 @@ pub fn parse_foreign_arp_entries(
             {
                 return None;
             }
-            Some(Client { ip, mac, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None })
+            Some(Client { ip, mac, hostname: None, connected: false, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None })
         })
         .collect();
     clients.sort_by_key(|c| c.ip);
@@ -254,7 +273,7 @@ pub fn new_client_macs(
 ) -> Vec<[u8; 6]> {
     clients
         .iter()
-        .filter(|c| !c.ip.is_unspecified() && !known.contains(&c.mac))
+        .filter(|c| c.connected && !c.ip.is_unspecified() && !known.contains(&c.mac))
         .map(|c| c.mac)
         .collect()
 }
@@ -286,8 +305,8 @@ mod tests {
         assert_eq!(
             clients,
             vec![
-                Client { ip: Ipv4Addr::new(192, 168, 137, 5), mac: MAC_A, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None },
-                Client { ip: Ipv4Addr::new(192, 168, 137, 20), mac: MAC_B, hostname: None, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None },
+                Client { ip: Ipv4Addr::new(192, 168, 137, 5), mac: MAC_A, hostname: None, connected: false, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None },
+                Client { ip: Ipv4Addr::new(192, 168, 137, 20), mac: MAC_B, hostname: None, connected: false, upload_bytes: 0, download_bytes: 0, today_upload_bytes: 0, today_download_bytes: 0, blacklisted: false, paused: false, night_schedule: None, schedule_active: false, youtube_limit: None, youtube_limited_remaining_secs: None, youtube_used_today_minutes: None },
             ]
         );
     }
@@ -335,10 +354,11 @@ mod tests {
 
     #[test]
     fn new_clients_detected_once() {
-        let clients = parse_arp_entries(
+        let mut clients = parse_arp_entries(
             &[(ip("192.168.137.5"), MAC_A, DYNAMIC), (ip("192.168.137.6"), MAC_B, DYNAMIC)],
             hotspot_subnet(),
         );
+        mark_connected(&mut clients, &[MAC_A, MAC_B]);
         let mut known = std::collections::HashSet::new();
         assert_eq!(new_client_macs(&known, &clients), vec![MAC_A, MAC_B]);
         known.insert(MAC_A);
@@ -374,6 +394,23 @@ mod tests {
         let all = Ipv4Subnet::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap();
         assert!(all.contains(Ipv4Addr::new(8, 8, 8, 8)));
     }
+    #[test]
+    fn mark_connected_only_peer_macs() {
+        let mut clients = vec![
+            Client { mac: MAC_A, ..Client::default() },
+            Client { mac: MAC_B, ..Client::default() },
+        ];
+        mark_connected(&mut clients, &[MAC_A]);
+        assert!(clients[0].connected);
+        assert!(!clients[1].connected);
+        // Snapshot lama tanpa field connected = tampil.
+        let old: Client = serde_json::from_str(
+            r#"{"ip":"192.168.50.10","mac":[1,2,3,4,5,6]}"#,
+        )
+        .unwrap();
+        assert!(old.connected);
+    }
+
     #[test]
     fn foreign_arp_clients_only_hotspot_idx_outside_subnet() {
         let subnet = Ipv4Subnet::new(Ipv4Addr::new(192, 168, 50, 0), 24).unwrap();

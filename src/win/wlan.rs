@@ -25,6 +25,8 @@ pub struct HostedStatus {
     pub adapter_guid: String,
     pub channel_freq_khz: u32,
     pub peers: u32,
+    /// MAC peer radio yang sedang terhubung (PeerList).
+    pub peer_macs: Vec<[u8; 6]>,
 }
 
 /// Implementasi Windows `WlanHostedNetwork`. Handle WLAN dibuka malas
@@ -122,7 +124,7 @@ impl WinWlan {
     /// QueryStatus mentah: (state, guid ternormalisasi, freq kHz,
     /// peer). Dipisah dari connection settings supaya poll adapter
     /// tidak ikut gagal hanya karena query SSID gagal.
-    fn query_status_raw(&mut self) -> Result<(i32, String, u32, u32), WinError> {
+    fn query_status_raw(&mut self) -> Result<(i32, String, u32, u32, Vec<[u8; 6]>), WinError> {
         let handle = self.ensure_open()?;
         let mut p: *mut WLAN_HOSTED_NETWORK_STATUS = std::ptr::null_mut();
         let rc = unsafe { WlanHostedNetworkQueryStatus(handle, &mut p, None) };
@@ -140,25 +142,38 @@ impl WinWlan {
             ));
         }
         // SAFETY: pointer status dari API; salin field yang dibutuhkan
-        // sebelum WlanFreeMemory. PeerList tidak dipakai (daftar klien
-        // dari ARP, sesuai laporan perilaku).
-        let (state, guid, freq_khz, peers) = unsafe {
+        // sebelum WlanFreeMemory. PeerList adalah array variabel
+        // dwNumberOfPeers entri di ekor struct; dibatasi 256.
+        let (state, guid, freq_khz, peers, peer_macs) = unsafe {
             let s = &*p;
+            let count = (s.dwNumberOfPeers as usize).min(256);
+            let peer_macs = std::slice::from_raw_parts(s.PeerList.as_ptr(), count)
+                .iter()
+                .map(|peer| peer.PeerMacAddress)
+                .collect::<Vec<[u8; 6]>>();
             (
                 s.HostedNetworkState.0,
                 s.IPDeviceID,
                 s.ulChannelFrequency,
                 s.dwNumberOfPeers,
+                peer_macs,
             )
         };
         unsafe { WlanFreeMemory(p as *const c_void) };
-        Ok((state, normalize_guid(&guid_string(&guid)), freq_khz, peers))
+        Ok((
+            state,
+            normalize_guid(&guid_string(&guid)),
+            freq_khz,
+            peers,
+            peer_macs,
+        ))
     }
 
     /// Status lengkap untuk tampilan; `status_active` adalah versi
     /// boolean-nya untuk orkestrasi.
     pub fn status_info(&mut self) -> Result<HostedStatus, WinError> {
-        let (state, adapter_guid, channel_freq_khz, peers) = self.query_status_raw()?;
+        let (state, adapter_guid, channel_freq_khz, peers, peer_macs) =
+            self.query_status_raw()?;
         let settings = self.connection_settings()?;
         Ok(HostedStatus {
             state,
@@ -166,6 +181,7 @@ impl WinWlan {
             adapter_guid,
             channel_freq_khz,
             peers,
+            peer_macs,
         })
     }
 
@@ -251,7 +267,7 @@ impl WlanHostedNetwork for WinWlan {
         // tersimpan di profil hosted network Windows. Buffer wajib
         // passphrase + terminating NUL supaya dwKeyLength (diturunkan
         // crate windows dari panjang slice) = len+1 di range 9-64;
-        // len saja ditolak kode 87 (bukti lapangan 30 Des 2026,
+        // len saja ditolak kode 87 (bukti lapangan laptop uji 30 Des 2026,
         // lihat secondary_key_buffer di core).
         let key_buffer = secondary_key_buffer(passphrase);
         let rc = unsafe {
@@ -343,7 +359,7 @@ impl WlanHostedNetwork for WinWlan {
     }
 
     fn status_active(&mut self) -> Result<bool, WinError> {
-        let (state, _, _, _) = self.query_status_raw()?;
+        let (state, _, _, _, _) = self.query_status_raw()?;
         Ok(state == wlan_hosted_network_active.0)
     }
 
@@ -354,7 +370,7 @@ impl WlanHostedNetwork for WinWlan {
         // ICS yang memasang alamatnya. Pemulihan PowerShell hanya bila
         // adapter ABSEN dari enumerasi (disabled/hidden), sesudah
         // beberapa poll memberi kesempatan muncul sendiri.
-        let (_, adapter_guid, _, _) = self.query_status_raw()?;
+        let (_, adapter_guid, _, _, _) = self.query_status_raw()?;
         if self.hosted_adapter_present(&adapter_guid)? {
             self.not_ready_polls = 0;
             return Ok(true);

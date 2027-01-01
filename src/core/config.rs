@@ -345,7 +345,63 @@ impl From<serde_json::Error> for ConfigError {
     }
 }
 
+/// Kelompok config yang berubah di luar GUI (mis. lewat API
+/// lokal) sejak bacaan terakhir. GUI polling file config tiap
+/// snapshot dan hanya mengadopsi kelompok yang berubah, jadi
+/// edit lokal yang belum disimpan tidak tertimpa nilai lama
+/// service. Murni, diuji di Linux.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalConfigChanges {
+    pub youtube_limits: bool,
+    pub night_schedules: bool,
+    pub queue_tree: bool,
+    pub bandwidth: bool,
+    pub portal: bool,
+    pub network: bool,
+    pub identity: bool,
+    pub toggles: bool,
+    pub lists: bool,
+}
+
+pub fn external_config_changes(old: &Config, new: &Config) -> ExternalConfigChanges {
+    ExternalConfigChanges {
+        youtube_limits: old.youtube_limits != new.youtube_limits,
+        night_schedules: old.night_schedules != new.night_schedules,
+        queue_tree: old.queue_tree != new.queue_tree,
+        bandwidth: old.bandwidth_per_client_kbps != new.bandwidth_per_client_kbps
+            || old.bandwidth_total_kbps != new.bandwidth_total_kbps
+            || old.bandwidth_auto_fair != new.bandwidth_auto_fair,
+        portal: old.portal_monitor_enabled != new.portal_monitor_enabled
+            || old.portal_auto_login_enabled != new.portal_auto_login_enabled
+            || old.portal_status_url != new.portal_status_url
+            || old.portal_login_url != new.portal_login_url,
+        network: old.net != new.net
+            || old.dns_mode != new.dns_mode
+            || old.upstream_adapter != new.upstream_adapter
+            || old.mode != new.mode,
+        identity: old.ssid != new.ssid || old.language != new.language,
+        toggles: old.anti_sleep != new.anti_sleep
+            || old.wlan_power_saving_off != new.wlan_power_saving_off
+            || old.notify_new_client != new.notify_new_client
+            || old.notify_upstream != new.notify_upstream
+            || old.auto_reboot != new.auto_reboot
+            || old.auto_start_hotspot != new.auto_start_hotspot
+            || old.ttl_normalize != new.ttl_normalize,
+        lists: old.blacklist != new.blacklist || old.paused != new.paused,
+    }
+}
+
 impl Config {
+    /// Salinan tanpa rahasia untuk perbandingan polling GUI:
+    /// passphrase dan blob kode voucher tidak ikut dibandingkan
+    /// maupun diadopsi dari bacaan berkala.
+    pub fn sanitized_for_polling(&self) -> Config {
+        let mut cfg = self.clone();
+        cfg.passphrase.clear();
+        cfg.voucher_code_dpapi.clear();
+        cfg
+    }
+
     pub fn bandwidth_limit(&self) -> BandwidthLimit {
         BandwidthLimit {
             per_client_kbps: self.bandwidth_per_client_kbps,
@@ -545,6 +601,39 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn external_changes_only_report_changed_groups() {
+        let old = Config::default();
+        assert_eq!(
+            external_config_changes(&old, &old.clone()),
+            ExternalConfigChanges::default()
+        );
+        // Jeda YouTube 15 -> 30 lewat API: hanya kelompok
+        // youtube_limits yang berubah.
+        let mut new = old.clone();
+        new.youtube_limits.push(crate::core::ytlimit::YoutubeLimit {
+            mac: "AA-BB-CC-DD-EE-FF".into(),
+            enabled: true,
+            session_minutes: 30,
+            break_minutes: 30,
+            daily_minutes: 180,
+        });
+        let changes = external_config_changes(&old, &new);
+        assert!(changes.youtube_limits);
+        assert!(!changes.night_schedules && !changes.queue_tree);
+        // Rahasia tidak ikut perbandingan polling.
+        let mut secret = old.clone();
+        secret.passphrase = "baru".into();
+        secret.voucher_code_dpapi = "abcd".into();
+        assert_eq!(
+            external_config_changes(
+                &old.sanitized_for_polling(),
+                &secret.sanitized_for_polling()
+            ),
+            ExternalConfigChanges::default()
+        );
     }
 
     #[test]

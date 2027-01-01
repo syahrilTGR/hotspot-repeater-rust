@@ -388,6 +388,8 @@ pub fn client_json(client: &Client) -> Value {
         "ip": client.ip.to_string(),
         "mac": format_mac(client.mac),
         "hostname": client.hostname,
+        "connected": client.connected,
+        "lease_only": !client.connected,
         "upload_bytes": client.upload_bytes,
         "download_bytes": client.download_bytes,
         "today_upload_bytes": client.today_upload_bytes,

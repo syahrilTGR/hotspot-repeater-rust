@@ -4,6 +4,28 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2027-01-01
+
+### Added
+
+- Timestamp at the right side of the main-window message/log
+  field showing when the displayed message occurred.
+- The GUI adopts config changes made outside it (local API)
+  in real time: it polls the service config every snapshot
+  (5 seconds) and when reopened from the tray, updating
+  limit/schedule/queue and other fields without overwriting
+  a field the user is currently typing in.
+- `GET /api/v1/clients` distinguishes active radio peers
+  (`connected`, plus `connected_count`) from stale DHCP
+  leases of devices that are off (`lease_only`, plus
+  `lease_only_count`).
+
+### Changed
+
+- The client table now shows only devices currently
+  connected as Hosted Network radio peers; stale leases of
+  powered-off devices no longer appear as connected clients.
+
 ## [0.7.3] - 2027-01-01
 
 ### Fixed

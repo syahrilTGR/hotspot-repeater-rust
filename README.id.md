@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.7.3-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.8.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -44,8 +44,15 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   [WinDivert](https://reqrypt.org/windivert.html).
 - **Mode ICS sebagai fallback** — Internet Connection Sharing Windows
   klasik, dipilih manual bila Mode Router tidak cocok di mesinmu.
-- **Tabel klien** — nama perangkat (dari hostname DHCP), IP, byte
-  upload dan download, dan status, dalam kolom yang lurus.
+- **Tabel klien** — hanya perangkat yang sedang terhubung sebagai
+  peer radio Hosted Network: nama (dari hostname DHCP), IP, byte
+  upload dan download, dan status, dalam kolom yang lurus. Lease
+  DHCP lama perangkat yang mati tidak masuk tabel; API lokal
+  menandainya `lease_only`, bukan `connected`. Field pesan/log di
+  jendela utama menampilkan tanggal dan jam pesan itu terjadi di
+  sisi kanannya, dan GUI mengadopsi perubahan config lewat API
+  lokal secara real-time (polling 5 detik dan saat dibuka lagi
+  dari tray) tanpa menimpa field yang sedang diketik.
 - **Kontrol per klien** — blacklist MAC (tanpa lease, tanpa NAT) atau
   pause/resume internetnya selagi tetap tersambung WiFi.
 - **QR code WiFi** — tamu gabung dengan memindai, tanpa mengetik

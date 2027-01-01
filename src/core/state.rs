@@ -304,6 +304,19 @@ pub fn format_timestamp(year: u16, month: u16, day: u16, hour: u16, min: u16, se
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
 }
 
+/// Label waktu di kanan field log homepage GUI: timestamp log
+/// `2027-01-01 10:16:10` dipecah dua baris tanggal/jam supaya
+/// muat di kolom sempit kanan field. Format tak dikenal
+/// dikembalikan apa adanya. Murni, diuji di Linux.
+pub fn message_time_label(timestamp: &str) -> String {
+    match timestamp.split_once(' ') {
+        Some((date, time)) if !date.is_empty() && !time.is_empty() => {
+            format!("{date}\r\n{time}")
+        }
+        _ => timestamp.to_string(),
+    }
+}
+
 /// Timestamp UTC dari detik Unix (fallback non-Windows). Konversi
 /// sipil Howard Hinnant, tanpa crate tanggal.
 pub fn format_timestamp_utc(unix_secs: u64) -> String {
@@ -493,7 +506,7 @@ pub fn acquire_decision(acquired: bool, handoff: bool, attempt: u32, max_attempt
 
 /// Batas ukuran log sebelum dirotasi ke `hotspot.log.old` (satu
 /// generasi). Aplikasi autostart jalan berbulan-bulan; log tidak
-/// boleh tumbuh tanpa batas di disk laptop lama.
+/// boleh tumbuh tanpa batas di disk laptop uji.
 pub const LOG_MAX_BYTES: u64 = 1_000_000;
 
 /// Penulis log file append-only dengan timestamp + PID per baris.
@@ -713,6 +726,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn message_time_label_splits_date_and_time() {
+        assert_eq!(
+            message_time_label("2027-01-01 10:16:10"),
+            "2027-01-01\r\n10:16:10"
+        );
+        assert_eq!(message_time_label(""), "");
+        assert_eq!(message_time_label("tanpa-spasi"), "tanpa-spasi");
     }
 
     #[test]
