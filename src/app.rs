@@ -68,7 +68,7 @@ use windows::Win32::UI::Controls::{
     LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVIS_FOCUSED, LVIS_SELECTED, LVNI_SELECTED,
     DTM_GETSYSTEMTIME, DTM_SETSYSTEMTIME, ICC_DATE_CLASSES,
-    LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT, NMLISTVIEW,
+    LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVM_GETHEADER, LVS_EX_FULLROWSELECT, NMLISTVIEW,
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, ICC_LISTVIEW_CLASSES,
     INITCOMMONCONTROLSEX,
 };
@@ -3177,18 +3177,34 @@ fn set_list_columns(hwnd: HWND, headers: &[(&str, bool)]) {
         col.fmt = if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT };
         col.pszText = windows::core::PWSTR(text_w.as_mut_ptr());
         unsafe {
-            // Insert gagal (sudah ada) -> timpa teks/format saja.
-            let inserted = SendMessageW(
-                hwnd,
-                LVM_INSERTCOLUMNW,
-                Some(WPARAM(i)),
-                Some(LPARAM(&mut col as *mut LVCOLUMNW as isize)),
-            )
-            .0;
-            if inserted < 0 {
+            // Kolom yang sudah ada ditimpa teks/formatnya saja:
+            // LVM_INSERTCOLUMNW pada indeks terisi menyisipkan
+            // kolom baru dan menggeser sisanya (header sort
+            // dipasang ulang tiap klik, kolom membengkak).
+            // HDM_GETITEMCOUNT = 0x1200 pada header ListView.
+            let header = SendMessageW(hwnd, LVM_GETHEADER, None, None).0;
+            let count = if header != 0 {
+                SendMessageW(
+                    HWND(header as *mut core::ffi::c_void),
+                    0x1200,
+                    None,
+                    None,
+                )
+                .0
+            } else {
+                0
+            };
+            if (i as isize) < count {
                 SendMessageW(
                     hwnd,
                     LVM_SETCOLUMNW,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(&mut col as *mut LVCOLUMNW as isize)),
+                );
+            } else {
+                SendMessageW(
+                    hwnd,
+                    LVM_INSERTCOLUMNW,
                     Some(WPARAM(i)),
                     Some(LPARAM(&mut col as *mut LVCOLUMNW as isize)),
                 );
