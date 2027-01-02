@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.9.1-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.10.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -99,6 +99,8 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   berisi grafik download/upload 60 detik, laju langsung per kelas
   queue (call/game/browsing/YouTube/unduhan, plus byte ditahan)
   dan per klien terhubung, diperbarui tiap detik selama terbuka.
+  Klik header kolom untuk sort ascending/descending (tabel
+  klien dan kedua tabel traffic, panah tampil di header).
 - **Riwayat pemakaian harian (SQLite)** — upload/download per
   perangkat per hari, retensi 365 hari, kolom "Hari ini" di tabel
   klien dan dialog riwayat rentang Hari/Minggu/Bulan/Custom

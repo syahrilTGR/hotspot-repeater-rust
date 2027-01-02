@@ -11,7 +11,7 @@ as your own hotspot — with DHCP, DNS, NAT, a client table, and autostart.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Release](https://img.shields.io/badge/release-v0.9.1-green.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.10.0-green.svg)](CHANGELOG.md)
 
 **English** · [Bahasa Indonesia](README.id.md)
 
@@ -78,6 +78,8 @@ old hardware with old GPU drivers.
   with a 60-second download/upload graph, live rates per queue
   class (call/game/browsing/YouTube/download, plus held bytes)
   and per connected client, refreshed every second while open.
+  Clicking a column header sorts ascending/descending (client
+  table and both traffic tables, arrow shown in the header).
 - **TTL normalization** — outbound NAT packets leave with TTL 128,
   the Windows host's own default, instead of each client's original
   TTL (Android/Linux 64, Windows 128). Option in Settings, on by

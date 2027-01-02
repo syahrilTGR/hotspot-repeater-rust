@@ -276,10 +276,153 @@ mod tests {
     }
 
     #[test]
+    fn sort_toggle_and_arrow() {
+        let mut sort = SortState::default();
+        sort.toggle(2);
+        assert_eq!((sort.column, sort.ascending), (Some(2), true));
+        assert_eq!(sort.arrow(2), " \u{25b2}");
+        sort.toggle(2);
+        assert!(!sort.ascending);
+        assert_eq!(sort.arrow(2), " \u{25bc}");
+        sort.toggle(0);
+        assert_eq!((sort.column, sort.ascending), (Some(0), true));
+        assert_eq!(sort.arrow(2), "");
+    }
+
+    #[test]
+    fn sort_clients_by_download_descending() {
+        let mut clients = vec![
+            client([1; 6], 0, 100, true),
+            client([2; 6], 0, 900, true),
+            client([3; 6], 0, 500, true),
+        ];
+        let mut sort = SortState::default();
+        sort.toggle(3);
+        sort.toggle(3);
+        sort_clients(&mut clients, sort);
+        let downs: Vec<u64> = clients.iter().map(|c| c.download_bytes).collect();
+        assert_eq!(downs, vec![900, 500, 100]);
+    }
+
+    #[test]
+    fn sort_traffic_rows_and_classes() {
+        let mut rates = vec![
+            ClientRate { mac: [1; 6], name: "b".into(), ip: "192.168.50.11".into(), rate: Rate { up_bps: 0.0, down_bps: 10.0 } },
+            ClientRate { mac: [2; 6], name: "a".into(), ip: "192.168.50.10".into(), rate: Rate { up_bps: 0.0, down_bps: 99.0 } },
+        ];
+        let mut sort = SortState::default();
+        sort.toggle(2);
+        sort_client_rates(&mut rates, sort);
+        assert_eq!(rates[0].name, "b");
+        sort.toggle(2);
+        sort_client_rates(&mut rates, sort);
+        assert_eq!(rates[0].name, "a");
+
+        let mut sample = TrafficSample::default();
+        sample.classes[TrafficClass::Game.index()].down_bps = 500.0;
+        sample.classes[TrafficClass::Call.index()].down_bps = 50.0;
+        let mut class_sort = SortState::default();
+        class_sort.toggle(1);
+        class_sort.toggle(1);
+        let order = sort_class_order(&sample, &QueueCounters::default(), class_sort);
+        assert_eq!(order[0], TrafficClass::Game.index());
+    }
+
+    #[test]
     fn format_rate_units_and_decimal() {
         assert_eq!(format_rate(0.0, ','), "0 bps");
         assert_eq!(format_rate(42_000.0, ','), "42 kbps");
         assert_eq!(format_rate(1_500_000.0, ','), "1,5 Mbps");
         assert_eq!(format_rate(1_500_000.0, '.'), "1.5 Mbps");
     }
+}
+
+/// Keadaan sort tabel GUI: kolom terpilih + arah. Klik kolom
+/// sama membalik arah, klik kolom lain mulai ascending.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SortState {
+    pub column: Option<usize>,
+    pub ascending: bool,
+}
+
+impl SortState {
+    pub fn toggle(&mut self, column: usize) {
+        if self.column == Some(column) {
+            self.ascending = !self.ascending;
+        } else {
+            self.column = Some(column);
+            self.ascending = true;
+        }
+    }
+
+    /// Panah indikator header kolom ini ("" bila bukan kolom sort).
+    pub fn arrow(&self, column: usize) -> &'static str {
+        if self.column != Some(column) {
+            ""
+        } else if self.ascending {
+            " \u{25b2}"
+        } else {
+            " \u{25bc}"
+        }
+    }
+
+    fn apply<T: PartialOrd>(&self, a: &T, b: &T) -> std::cmp::Ordering {
+        let ord = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        if self.ascending { ord } else { ord.reverse() }
+    }
+}
+
+/// Sort klien tabel utama: 0 nama, 1 IP, 2 upload, 3 download,
+/// 4 hari ini, 5 status (blacklist/pause/jadwal/limit kasar).
+pub fn sort_clients(clients: &mut [Client], sort: SortState) {
+    let Some(col) = sort.column else { return };
+    clients.sort_by(|a, b| {
+        let name = |c: &Client| {
+            c.hostname.clone().unwrap_or_else(|| super::clients::format_mac(c.mac))
+        };
+        match col {
+            1 => sort.apply(&a.ip, &b.ip),
+            2 => sort.apply(&a.upload_bytes, &b.upload_bytes),
+            3 => sort.apply(&a.download_bytes, &b.download_bytes),
+            4 => sort.apply(
+                &(a.today_upload_bytes + a.today_download_bytes),
+                &(b.today_upload_bytes + b.today_download_bytes),
+            ),
+            5 => sort.apply(
+                &(a.blacklisted, a.paused, a.schedule_active),
+                &(b.blacklisted, b.paused, b.schedule_active),
+            ),
+            _ => sort.apply(&name(a).to_lowercase(), &name(b).to_lowercase()),
+        }
+    });
+}
+
+/// Sort baris klien traffic: 0 nama, 1 IP, 2 download, 3 upload.
+pub fn sort_client_rates(clients: &mut [ClientRate], sort: SortState) {
+    let Some(col) = sort.column else { return };
+    clients.sort_by(|a, b| match col {
+        1 => sort.apply(&a.ip, &b.ip),
+        2 => sort.apply(&a.rate.down_bps, &b.rate.down_bps),
+        3 => sort.apply(&a.rate.up_bps, &b.rate.up_bps),
+        _ => sort.apply(&a.name.to_lowercase(), &b.name.to_lowercase()),
+    });
+}
+
+/// Urutan indeks kelas traffic: 0 nama/prioritas, 1 download,
+/// 2 upload, 3 byte ditahan.
+pub fn sort_class_order(
+    sample: &TrafficSample,
+    counters: &QueueCounters,
+    sort: SortState,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..5).collect();
+    let Some(col) = sort.column else { return order };
+    let held = |i: usize| counters.upload[i].held_bytes + counters.download[i].held_bytes;
+    order.sort_by(|&a, &b| match col {
+        1 => sort.apply(&sample.classes[a].down_bps, &sample.classes[b].down_bps),
+        2 => sort.apply(&sample.classes[a].up_bps, &sample.classes[b].up_bps),
+        3 => sort.apply(&held(a), &held(b)),
+        _ => sort.apply(&a, &b),
+    });
+    order
 }

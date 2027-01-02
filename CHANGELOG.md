@@ -4,6 +4,16 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2027-01-02
+
+### Added
+
+- Clicking a column header sorts ascending/descending in the
+  main client table and both real-time traffic tables (per
+  queue class and per client), with a direction arrow in the
+  active header. Numeric columns sort by value, not by their
+  formatted text; the selected client stays selected.
+
 ## [0.9.1] - 2027-01-02
 
 ### Fixed

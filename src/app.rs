@@ -26,7 +26,10 @@ use crate::core::schedule::{
 use crate::core::i18n::{strings, Strings};
 use crate::core::portal::{voucher_code_mask, voucher_field_replacement};
 use crate::core::queuetree::{QueueTree, TrafficClass};
-use crate::core::traffic::{format_rate, TrafficSampler};
+use crate::core::traffic::{
+    format_rate, sort_class_order, sort_client_rates, sort_clients, SortState,
+    TrafficSampler,
+};
 use crate::core::ytlimit::YoutubeLimit;
 use crate::core::state::{
     message_time_label, start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS,
@@ -65,7 +68,7 @@ use windows::Win32::UI::Controls::{
     LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVIS_FOCUSED, LVIS_SELECTED, LVNI_SELECTED,
     DTM_GETSYSTEMTIME, DTM_SETSYSTEMTIME, ICC_DATE_CLASSES,
-    LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT,
+    LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT, NMLISTVIEW,
     LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, ICC_LISTVIEW_CLASSES,
     INITCOMMONCONTROLSEX,
 };
@@ -1217,6 +1220,12 @@ struct App {
     traffic_sampler: TrafficSampler,
     traffic_epoch: Instant,
     traffic_rows_shown: Vec<Vec<String>>,
+    /// Sort klik header: tabel klien utama, kelas traffic,
+    /// klien traffic. Default tanpa sort (urutan snapshot /
+    /// prioritas kelas / laju terbesar).
+    clients_sort: SortState,
+    traffic_classes_sort: SortState,
+    traffic_clients_sort: SortState,
     history_range: i32,
     /// Picker tanggal Custom sudah diberi default sekali.
     history_dates_set: bool,
@@ -1393,6 +1402,9 @@ impl App {
             traffic_sampler: TrafficSampler::new(),
             traffic_epoch: Instant::now(),
             traffic_rows_shown: Vec::new(),
+            clients_sort: SortState::default(),
+            traffic_classes_sort: SortState::default(),
+            traffic_clients_sort: SortState::default(),
             history_range: 1,
             history_dates_set: false,
             controls: Controls::new(),
@@ -2106,8 +2118,8 @@ impl App {
             (TrafficClass::Download, Language::En) => "Download",
         };
         let mut rows: Vec<Vec<String>> = Vec::new();
-        for class in TrafficClass::ALL {
-            let i = class.index();
+        for i in sort_class_order(&sample, &counters, self.traffic_classes_sort) {
+            let class = TrafficClass::ALL[i];
             let held = counters.upload[i].held_bytes
                 + counters.download[i].held_bytes;
             rows.push(vec![
@@ -2117,7 +2129,9 @@ impl App {
                 format_bytes(held, decimal),
             ]);
         }
-        for client in &sample.clients {
+        let mut client_rates = sample.clients.clone();
+        sort_client_rates(&mut client_rates, self.traffic_clients_sort);
+        for client in &client_rates {
             rows.push(vec![
                 client.name.clone(),
                 client.ip.clone(),
@@ -3041,20 +3055,27 @@ fn clients_selected(hwnd: HWND) -> isize {
 
 /// Pasang header kolom tabel klien. Dipanggil saat kontrol dibuat
 /// dan saat bahasa berubah (LVM_SETCOLUMNW menimpa teksnya).
-fn set_client_columns(hwnd: HWND, t: &Strings) {
+fn set_client_columns(hwnd: HWND, t: &Strings, sort: SortState) {
     // Upload/Download = sesi Start berjalan; Hari ini =
     // total tanggal lokal lintas sesi dari riwayat SQLite.
-    set_list_columns(
-        hwnd,
-        &[
-            (t.col_name, false),
-            ("IP", false),
-            ("Upload", true),
-            ("Download", true),
-            (t.col_today, true),
-            (t.col_status, false),
-        ],
-    );
+    let labels: Vec<String> = [
+        t.col_name.to_string(),
+        "IP".to_string(),
+        "Upload".to_string(),
+        "Download".to_string(),
+        t.col_today.to_string(),
+        t.col_status.to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, label)| format!("{label}{}", sort.arrow(i)))
+    .collect();
+    let headers: Vec<(&str, bool)> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| (label.as_str(), matches!(i, 2 | 3 | 4)))
+        .collect();
+    set_list_columns(hwnd, &headers);
 }
 
 /// Header kolom dialog Riwayat: per perangkat + per hari,
@@ -3084,25 +3105,45 @@ fn set_history_columns(devices: HWND, daily: HWND, t: &Strings) {
 
 /// Header kolom dialog Traffic: per kelas + per klien,
 /// laju rata kanan.
-fn set_traffic_columns(classes: HWND, clients: HWND, t: &Strings) {
-    set_list_columns(
-        classes,
-        &[
-            (t.traffic_col_class, false),
-            ("\u{2193} Download", true),
-            ("\u{2191} Upload", true),
-            (t.traffic_held, true),
-        ],
-    );
-    set_list_columns(
-        clients,
-        &[
-            (t.col_name, false),
-            ("IP", false),
-            ("\u{2193} Download", true),
-            ("\u{2191} Upload", true),
-        ],
-    );
+fn set_traffic_columns(
+    classes: HWND,
+    clients: HWND,
+    t: &Strings,
+    class_sort: SortState,
+    client_sort: SortState,
+) {
+    let class_labels: Vec<String> = [
+        t.traffic_col_class.to_string(),
+        "\u{2193} Download".to_string(),
+        "\u{2191} Upload".to_string(),
+        t.traffic_held.to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, label)| format!("{label}{}", class_sort.arrow(i)))
+    .collect();
+    let class_headers: Vec<(&str, bool)> = class_labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| (label.as_str(), i > 0))
+        .collect();
+    set_list_columns(classes, &class_headers);
+    let client_labels: Vec<String> = [
+        t.col_name.to_string(),
+        "IP".to_string(),
+        "\u{2193} Download".to_string(),
+        "\u{2191} Upload".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, label)| format!("{label}{}", client_sort.arrow(i)))
+    .collect();
+    let client_headers: Vec<(&str, bool)> = client_labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| (label.as_str(), i > 1))
+        .collect();
+    set_list_columns(clients, &client_headers);
 }
 
 fn size_traffic_columns(classes: HWND, clients: HWND, total_w: i32, dpi: u32) {
@@ -3957,7 +3998,7 @@ impl App {
                 Some(LPARAM(LVS_EX_FULLROWSELECT as isize)),
             );
         }
-        set_client_columns(c.clients, &self.t());
+        set_client_columns(c.clients, &self.t(), self.clients_sort);
         c.blacklist_btn = self.create_control(
             "BUTTON",
             "Blacklist",
@@ -4124,7 +4165,7 @@ impl App {
                 );
             }
         }
-        set_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, &t);
+        set_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, &t, self.traffic_classes_sort, self.traffic_clients_sort);
         c.traffic_close = self.create_traffic(
             "BUTTON", t.close, child | tab, IDC_TRAFFIC_CLOSE, f)?;
         self.controls = c;
@@ -4724,12 +4765,82 @@ impl App {
     /// Lease lama device mati disembunyikan (API tetap
     /// menampilkannya sebagai lease_only).
     fn visible_clients(&self) -> Vec<crate::core::clients::Client> {
-        self.snapshot
+        let mut clients: Vec<crate::core::clients::Client> = self
+            .snapshot
             .clients
             .iter()
             .filter(|client| client.connected)
             .cloned()
-            .collect()
+            .collect();
+        sort_clients(&mut clients, self.clients_sort);
+        clients
+    }
+
+    /// Klik header kolom: balik arah bila kolom sama, selain
+    /// itu ascending. Berlaku tabel klien utama + dua tabel
+    /// traffic; panah arah tampil di header kolom aktif.
+    fn on_column_click(&mut self, table_id: i32, column: i32) {
+        if column < 0 {
+            return;
+        }
+        let column = column as usize;
+        match table_id {
+            IDC_CLIENTS => {
+                // Pilihan dipertahankan per MAC sesudah urutan
+                // berubah, bukan per nomor baris.
+                let selected_mac = {
+                    let sel = clients_selected(self.controls.clients);
+                    if sel >= 0 {
+                        self.visible_clients()
+                            .get(sel as usize)
+                            .map(|c| c.mac)
+                    } else {
+                        None
+                    }
+                };
+                self.clients_sort.toggle(column);
+                set_client_columns(
+                    self.controls.clients,
+                    &self.t(),
+                    self.clients_sort,
+                );
+                self.refresh_ui();
+                if let Some(mac) = selected_mac {
+                    if let Some(row) = self
+                        .visible_clients()
+                        .iter()
+                        .position(|c| c.mac == mac)
+                    {
+                        select_client_row(self.controls.clients, row as i32);
+                    }
+                }
+            }
+            IDC_TRAFFIC_CLASSES => {
+                self.traffic_classes_sort.toggle(column);
+                set_traffic_columns(
+                    self.controls.traffic_classes_list,
+                    self.controls.traffic_clients_list,
+                    &self.t(),
+                    self.traffic_classes_sort,
+                    self.traffic_clients_sort,
+                );
+                self.traffic_rows_shown.clear();
+                self.fill_traffic();
+            }
+            IDC_TRAFFIC_CLIENTS => {
+                self.traffic_clients_sort.toggle(column);
+                set_traffic_columns(
+                    self.controls.traffic_classes_list,
+                    self.controls.traffic_clients_list,
+                    &self.t(),
+                    self.traffic_classes_sort,
+                    self.traffic_clients_sort,
+                );
+                self.traffic_rows_shown.clear();
+                self.fill_traffic();
+            }
+            _ => {}
+        }
     }
 
     fn refresh_ui(&mut self) {
@@ -5395,7 +5506,7 @@ impl App {
         set_text(c.traffic_classes_label, t.traffic_classes);
         set_text(c.traffic_clients_label, t.traffic_clients);
         set_text(c.traffic_close, t.close);
-        set_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, &t);
+        set_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, &t, self.traffic_classes_sort, self.traffic_clients_sort);
         set_text(
             self.traffic_hwnd,
             &format!("{} \u{2014} {}", t.traffic_title, WINDOW_TITLE),
@@ -5407,7 +5518,7 @@ impl App {
             &format!("{} \u{2014} {}", t.history_title, WINDOW_TITLE),
         );
         set_text(c.footer, &self.footer_text());
-        set_client_columns(c.clients, &t);
+        set_client_columns(c.clients, &t, self.clients_sort);
         self.upstream_labels.clear();
         self.clients_shown.clear();
         self.clients_label_shown.clear();
@@ -5951,6 +6062,17 @@ unsafe extern "system" fn traffic_wnd_proc(
             app.layout_traffic();
             LRESULT(0)
         }
+        WM_NOTIFY => {
+            let hdr = lparam.0 as *const NMHDR;
+            if !hdr.is_null() {
+                let hdr = unsafe { &*hdr };
+                if hdr.code == LVN_COLUMNCLICK {
+                    let list = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                    app.on_column_click(hdr.idFrom as i32, list.iSubItem);
+                }
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
@@ -6187,6 +6309,12 @@ unsafe extern "system" fn wnd_proc(
                     && !is_updating()
                 {
                     app.refresh_ui();
+                }
+                if hdr.idFrom == IDC_CLIENTS as usize
+                    && hdr.code == LVN_COLUMNCLICK
+                {
+                    let list = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                    app.on_column_click(IDC_CLIENTS, list.iSubItem);
                 }
             }
             LRESULT(0)
