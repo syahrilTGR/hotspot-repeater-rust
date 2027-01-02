@@ -3088,7 +3088,7 @@ fn set_traffic_columns(classes: HWND, clients: HWND, t: &Strings) {
     set_list_columns(
         classes,
         &[
-            (t.history_col_device, false),
+            (t.traffic_col_class, false),
             ("\u{2193} Download", true),
             ("\u{2191} Upload", true),
             (t.traffic_held, true),

@@ -4,6 +4,13 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2027-01-02
+
+### Fixed
+
+- The traffic dialog's per-class table header now reads
+  "Class"/"Kelas" instead of the device label.
+
 ## [0.9.0] - 2027-01-02
 
 ### Added
