@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.10.1-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.10.2-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 

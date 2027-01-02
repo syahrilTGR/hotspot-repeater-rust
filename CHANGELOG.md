@@ -16,7 +16,7 @@ All notable changes are recorded here. The format follows
   0.30 -> 0.40, download 0.45 -> 0.60; small download ACKs
   keep the old 0.45 reserve so TCP does not collapse).
 
-## [0.10.1] - 2027-01-02
+## [0.10.2] - 2027-01-02
 
 ### Fixed
 
