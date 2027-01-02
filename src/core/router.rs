@@ -603,7 +603,7 @@ impl Nat {
         let class=hint.or_else(||self.flow_class.get(&flow).copied()).unwrap_or_else(||classify_port(proto,dport));
         let class=self.note_udp_pattern(flow,proto,dport,p.len(),now,class);
         self.flow_class.insert(flow,class);
-        if !self.queue_up.allow(class,p.len(),now) { return NatOutcome::RateLimited; }
+        if !self.queue_up.allow_client(class,p.len(),now,Some(src)) { return NatOutcome::RateLimited; }
         let key=Key{proto,ip:src,port:sport};
         let span=(NAT_PORT_END-NAT_PORT_START+1) as u16;
         let mapped=*self.out.entry(key).or_insert_with(||{self.next=self.next.wrapping_add(1);NAT_PORT_START+(self.next%span)});
@@ -642,7 +642,7 @@ impl Nat {
         }
         class=self.note_udp_pattern(key,proto,sport,p.len(),now,class);
         self.flow_class.insert(key,class);
-        if !self.queue_down.allow(class,p.len(),now) { return NatOutcome::RateLimited; }
+        if !self.queue_down.allow_client(class,p.len(),now,Some(key.ip)) { return NatOutcome::RateLimited; }
         self.traffic.entry(key.ip).or_default().1 += p.len() as u64;
         p[16..20].copy_from_slice(&key.ip.octets());
         if proto==1{p[ihl+4..ihl+6].copy_from_slice(&key.port.to_be_bytes());}else{p[ihl+2..ihl+4].copy_from_slice(&key.port.to_be_bytes());}

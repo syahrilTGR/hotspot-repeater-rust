@@ -497,6 +497,24 @@ mod tests {
             r#"{"enabled":true,"total_kbps":10}"#
         ))
         .is_err());
+        // PCQ toggle lewat API: false tersimpan apa adanya,
+        // tanpa field = true (config lama).
+        match route(&req(
+            "POST",
+            "/api/v1/limits/queue-tree",
+            r#"{"enabled":true,"total_kbps":8000,"pcq_enabled":false}"#
+        )).unwrap() {
+            ApiAction::QueueTree(q) => assert!(!q.pcq_enabled),
+            other => panic!("{other:?}"),
+        }
+        match route(&req(
+            "POST",
+            "/api/v1/limits/queue-tree",
+            r#"{"enabled":true,"total_kbps":8000}"#
+        )).unwrap() {
+            ApiAction::QueueTree(q) => assert!(q.pcq_enabled),
+            other => panic!("{other:?}"),
+        }
         assert!(route(&req(
             "POST",
             "/api/v1/limits/youtube",

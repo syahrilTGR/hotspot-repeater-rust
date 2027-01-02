@@ -217,6 +217,7 @@ const IDC_TRAFFIC: i32 = 1087;
 const IDC_TRAFFIC_CLOSE: i32 = 1088;
 const IDC_TRAFFIC_CLASSES: i32 = 1089;
 const IDC_TRAFFIC_CLIENTS: i32 = 1090;
+const IDC_QUEUE_PCQ: i32 = 1091;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -817,6 +818,7 @@ struct Controls {
     queue_share_browse: HWND,
     queue_share_yt: HWND,
     queue_share_dl: HWND,
+    queue_pcq: HWND,
     ttl_normalize: HWND,
     portal_code_label: HWND,
     portal_code: HWND,
@@ -937,6 +939,7 @@ impl Controls {
             queue_share_browse: n,
             queue_share_yt: n,
             queue_share_dl: n,
+            queue_pcq: n,
             ttl_normalize: n,
             portal_code_label: n,
             portal_code: n,
@@ -988,7 +991,7 @@ impl Controls {
         }
     }
 
-    fn all(&self) -> [HWND; 114] {
+    fn all(&self) -> [HWND; 115] {
         [
             self.heading,
             self.subtitle,
@@ -1056,6 +1059,7 @@ impl Controls {
             self.queue_share_browse,
             self.queue_share_yt,
             self.queue_share_dl,
+            self.queue_pcq,
             self.ttl_normalize,
             self.portal_code_label,
             self.portal_code,
@@ -1655,11 +1659,13 @@ impl App {
                     c.queue_share_browse,
                     c.queue_share_yt,
                     c.queue_share_dl,
+                    c.queue_pcq,
                 ]) {
                     new_last.queue_tree = old.queue_tree;
                 } else {
                     self.queue_tree = cfg.queue_tree;
                     set_checked(c.queue_tree, self.queue_tree.enabled);
+                    set_checked(c.queue_pcq, self.queue_tree.pcq_enabled);
                     set_text(c.queue_total, &self.queue_tree.total_kbps.to_string());
                     for (hwnd, v) in [
                         (c.queue_share_call, self.queue_tree.call_share_pct),
@@ -2345,6 +2351,7 @@ impl App {
         }
         self.bandwidth_auto_fair = is_checked(self.controls.auto_fair);
         self.queue_tree.enabled = is_checked(self.controls.queue_tree);
+        self.queue_tree.pcq_enabled = is_checked(self.controls.queue_pcq);
         if let Some(v) = parse_kbps(self.controls.queue_total) {
             self.queue_tree.total_kbps = v;
         }
@@ -3879,6 +3886,10 @@ impl App {
                     | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
                 id, f)?;
         }
+        c.queue_pcq = self.create_setting(
+            "BUTTON", t.queue_pcq,
+            child | tab | BS_AUTOCHECKBOX as u32 | BS_MULTILINE as u32,
+            IDC_QUEUE_PCQ, f)?;
         // Portal voucher MikroTik: kode (password edit, DPAPI
         // saat Simpan) + checkbox pantau/login otomatis, lalu
         // URL cek status dan URL login yang bisa diubah.
@@ -4208,6 +4219,7 @@ impl App {
                 &self.bandwidth_total_kbps.to_string());
             set_checked(self.controls.auto_fair, self.bandwidth_auto_fair);
             set_checked(self.controls.queue_tree, self.queue_tree.enabled);
+            set_checked(self.controls.queue_pcq, self.queue_tree.pcq_enabled);
             set_text(self.controls.queue_total,
                 &self.queue_tree.total_kbps.to_string());
             for (hwnd, v) in [
@@ -4498,6 +4510,8 @@ impl App {
             .into_iter().enumerate() {
             move_window(hwnd, field_x + s(208) + s(i as i32 * 52), y, s(46), s(26), true);
         }
+        y += s(26) + s(6);
+        move_window(c.queue_pcq, x, y + s(3), w, s(24), true);
         y += s(26) + s(6);
         move_window(c.portal_code_label, x, y + s(5), label_w, s(18), true);
         move_window(c.portal_code, field_x, y, s(170), s(26), true);
@@ -4869,7 +4883,7 @@ impl App {
         // diperbarui -> sel yang sama ditulis ulang tanpa henti
         // -> stack overflow c00000fd, app tertutup sendiri
         // beberapa detik sesudah klien terhubung + traffic
-        // berubah (WER laptop uji 31 Des 06:24, ntdll). EN_CHANGE/
+        // berubah (WER T410i 31 Des 06:24, ntdll). EN_CHANGE/
         // CBN_SELCHANGE sudah dijaga is_updating; refresh
         // bersarang sekarang ditolak di pintu yang sama.
         if is_updating() {
@@ -5339,6 +5353,7 @@ impl App {
         set_checked(c.auto_reboot, self.auto_reboot);
         set_checked(c.auto_fair, self.bandwidth_auto_fair);
         set_checked(c.queue_tree, self.queue_tree.enabled);
+        set_checked(c.queue_pcq, self.queue_tree.pcq_enabled);
         set_checked(c.ttl_normalize, self.ttl_normalize);
         set_checked(c.portal_monitor, self.portal_monitor_enabled);
         set_checked(c.portal_auto_login, self.portal_auto_login_enabled);
@@ -5351,6 +5366,7 @@ impl App {
         set_enabled(c.bandwidth_total, bandwidth_enabled);
         set_enabled(c.auto_fair, bandwidth_enabled);
         set_enabled(c.queue_tree, bandwidth_enabled);
+        set_enabled(c.queue_pcq, bandwidth_enabled);
         set_enabled(c.queue_total, bandwidth_enabled);
         for hwnd in [c.queue_share_call, c.queue_share_game,
             c.queue_share_browse, c.queue_share_yt, c.queue_share_dl] {
@@ -5488,6 +5504,7 @@ impl App {
         set_text(c.queue_tree, t.queue_tree);
         set_text(c.queue_total_unit, t.bandwidth_total);
         set_text(c.queue_shares_label, t.queue_shares);
+        set_text(c.queue_pcq, t.queue_pcq);
         set_text(c.ttl_normalize, t.ttl_normalize);
         set_text(c.portal_code_label, t.portal_code);
         set_text(c.portal_monitor, t.portal_monitor);
@@ -5897,6 +5914,13 @@ impl App {
                 self.sync_form_from_controls();
                 self.local_error = None;
                 // ApplyConfig menerapkan queue tree ke NAT hidup.
+                self.save_config();
+                self.refresh_ui();
+            }
+            (IDC_QUEUE_PCQ, BN_CLICKED) => {
+                self.queue_tree.pcq_enabled = is_checked(self.controls.queue_pcq);
+                self.sync_form_from_controls();
+                self.local_error = None;
                 self.save_config();
                 self.refresh_ui();
             }
@@ -6667,7 +6691,7 @@ pub fn run_gui(autostart_flag: bool, handoff: bool) -> Result<(), String> {
 
 /// Daftarkan class + buat jendela utama. Ukuran awal client
 /// 520x640 logis, dijepit ke area kerja layar (1280x800 scaling
-/// 125% di laptop uji: tinggi client yang muat lebih kecil, daftar
+/// 125% di T410i: tinggi client yang muat lebih kecil, daftar
 /// klien menyusut lewat layout).
 fn create_main_window(app: &mut App) -> Result<HWND, String> {
     let hmodule = unsafe { GetModuleHandleW(None) }

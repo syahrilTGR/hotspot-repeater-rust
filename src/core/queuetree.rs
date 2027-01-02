@@ -8,6 +8,8 @@
 //! Default mati: perilaku lama tidak berubah.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -137,12 +139,33 @@ pub fn classify_domain(host: &str) -> Option<TrafficClass> {
 /// 19132-19133) = game, dicek sebelum rentang RTP;
 /// torrent 6881-6889 = unduhan; sisanya browsing.
 pub fn classify_port(proto: u8, remote_port: u16) -> TrafficClass {
+    // ICMP (ping) dan DNS eksternal: prioritas call agar
+    // ping/resolusi tidak antre di belakang trafik bulk.
+    if proto == 1 || remote_port == 53 {
+        return TrafficClass::Call;
+    }
+    // Port call eksplisit sebelum rentang game ML
+    // (5060/5061 SIP di tengah rentang 5000-5700).
+    if proto == 17 && matches!(remote_port, 3478 | 5349 | 5060 | 5061) {
+        return TrafficClass::Call;
+    }
+    // Mobile Legends (daftar komunitas, belum resmi):
+    // TCP+UDP 5000-5059, 5062-5700, 9000-9010, 10003;
+    // UDP 4001-4009, 8001, 8130, 9120, 9992; TCP 9443.
+    // Rentang 30000-30900 sengaja tidak ditambah: menelan
+    // RTP WebRTC (tetap Call di bawah).
+    if matches!(remote_port,
+        5000..=5059 | 5062..=5700 | 9000..=9010 | 10003)
+        && matches!(proto, 6 | 17)
+    {
+        return TrafficClass::Game;
+    }
     if proto == 17 {
         match remote_port {
-            3074 | 3724 | 6112..=6119 | 7000..=8000
+            3074 | 3724 | 4001..=4009 | 6112..=6119
+            | 7000..=8000 | 8001 | 8130 | 9120 | 9992
             | 19132..=19133 | 25565
             | 27015..=27036 => return TrafficClass::Game,
-            3478 | 5349 | 5060 | 5061 => return TrafficClass::Call,
             16384..=32767 => return TrafficClass::Call,
             6881..=6889 => return TrafficClass::Download,
             _ => {}
@@ -150,15 +173,16 @@ pub fn classify_port(proto: u8, remote_port: u16) -> TrafficClass {
     }
     if proto == 6 {
         match remote_port {
-            3724 | 6112..=6119 | 25565 | 27015..=27036 => {
-                return TrafficClass::Game
-            }
+            3724 | 6112..=6119 | 9443 | 25565
+            | 27015..=27036 => return TrafficClass::Game,
             6881..=6889 => return TrafficClass::Download,
             _ => {}
         }
     }
     TrafficClass::Browsing
 }
+
+fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,6 +200,11 @@ pub struct QueueTree {
     pub browsing_share_pct: u32,
     pub youtube_share_pct: u32,
     pub download_share_pct: u32,
+    /// PCQ ala MikroTik: bagi rata jaminan kelas bulk
+    /// (browsing/YouTube/unduhan) antar klien aktif.
+    /// Config lama tanpa field ini = nyala.
+    #[serde(default = "default_true")]
+    pub pcq_enabled: bool,
 }
 
 impl Default for QueueTree {
@@ -188,6 +217,7 @@ impl Default for QueueTree {
             browsing_share_pct: 25,
             youtube_share_pct: 20,
             download_share_pct: 15,
+            pcq_enabled: true,
         }
     }
 }
@@ -302,12 +332,19 @@ impl Bucket {
     }
 }
 
+struct SubBucket {
+    bucket: Bucket,
+    last_seen: Instant,
+}
+
 /// HTB satu arah: parent total + bucket jaminan per kelas.
 pub struct QueueTreeLimiter {
     config: QueueTree,
     parent: Option<Bucket>,
     classes: [Option<Bucket>; 5],
     counters: [ClassCounter; 5],
+    /// PCQ: sub-bucket per (kelas bulk, IP klien).
+    sub: HashMap<(usize, Ipv4Addr), SubBucket>,
 }
 
 impl Default for QueueTreeLimiter {
@@ -323,6 +360,7 @@ impl QueueTreeLimiter {
             parent: None,
             classes: [None; 5],
             counters: [ClassCounter::default(); 5],
+            sub: HashMap::new(),
         }
     }
     pub fn counters(&self) -> [ClassCounter; 5] {
@@ -339,6 +377,7 @@ impl QueueTreeLimiter {
         };
         self.parent = None;
         self.classes = [None; 5];
+        self.sub.clear();
     }
     #[cfg(test)]
     pub fn config(&self) -> QueueTree {
@@ -356,7 +395,75 @@ impl QueueTreeLimiter {
     /// pinjaman di atas jaminan hanya dari surplus parent
     /// di atas cadangan kelas lebih tinggi.
     pub fn allow(&mut self, class: TrafficClass, len: usize, now: Instant) -> bool {
+        self.allow_client(class, len, now, None)
+    }
+    /// Seperti `allow`, plus PCQ per klien untuk kelas
+    /// bulk bila `client` diketahui: jaminan kelas dibagi
+    /// rata antar klien aktif (terlihat <=5 dtk) di kelas
+    /// itu. Sendirian / pcq mati / call-game / client
+    /// None = perilaku lama persis. Token sub-bucket
+    /// dibebankan hanya bila paket lolos akhir.
+    pub fn allow_client(
+        &mut self,
+        class: TrafficClass,
+        len: usize,
+        now: Instant,
+        client: Option<Ipv4Addr>,
+    ) -> bool {
+        let pcq_key = if self.config.enabled
+            && self.config.pcq_enabled
+            && matches!(class,
+                TrafficClass::Browsing
+                | TrafficClass::Youtube
+                | TrafficClass::Download)
+        {
+            client.map(|ip| (class.index(), ip))
+        } else {
+            None
+        };
+        let mut pcq_rate_cap: Option<(f64, f64)> = None;
+        if let Some(key) = pcq_key {
+            self.sub.retain(|_, v| {
+                now.saturating_duration_since(v.last_seen).as_secs() <= 60
+            });
+            let total_bytes = self.config.total_kbps as f64 * 1000.0 / 8.0;
+            let guarantee = total_bytes
+                * self.config.share_pct(class) as f64 / 100.0;
+            let cap0 = Self::capacity(guarantee.max(1.0));
+            let entry = self.sub.entry(key).or_insert_with(|| SubBucket {
+                bucket: Bucket::new(cap0, now),
+                last_seen: now,
+            });
+            entry.last_seen = now;
+            let active = self.sub.iter()
+                .filter(|((idx, _), v)| *idx == key.0
+                    && now.saturating_duration_since(v.last_seen)
+                        .as_secs() <= 5)
+                .count();
+            if active >= 2 {
+                let rate = guarantee / active as f64;
+                let cap = Self::capacity(rate.max(1.0));
+                let entry = self.sub.get_mut(&key).unwrap();
+                entry.bucket.refill(rate, cap, now);
+                if entry.bucket.tokens < len as f64
+                    && entry.bucket.tokens < cap
+                {
+                    let counter = &mut self.counters[class.index()];
+                    counter.held_packets += 1;
+                    counter.held_bytes += len as u64;
+                    return false;
+                }
+                pcq_rate_cap = Some((rate, cap));
+            }
+        }
         let allowed = self.allow_inner(class, len, now);
+        if allowed {
+            if let (Some(key), Some(_)) = (pcq_key, pcq_rate_cap) {
+                if let Some(entry) = self.sub.get_mut(&key) {
+                    entry.bucket.tokens -= len as f64;
+                }
+            }
+        }
         let counter = &mut self.counters[class.index()];
         if allowed {
             counter.packets += 1;
@@ -476,6 +583,60 @@ mod tests {
         assert_eq!(classify_port(17, 20000), TrafficClass::Call);
         assert_eq!(classify_port(6, 6881), TrafficClass::Download);
         assert_eq!(classify_port(6, 443), TrafficClass::Browsing);
+        // Port ML sempit + ICMP/DNS prioritas (plan PCQ).
+        assert_eq!(classify_port(17, 5100), TrafficClass::Game);
+        assert_eq!(classify_port(6, 5100), TrafficClass::Game);
+        assert_eq!(classify_port(17, 5060), TrafficClass::Call);
+        assert_eq!(classify_port(17, 9010), TrafficClass::Game);
+        assert_eq!(classify_port(6, 9443), TrafficClass::Game);
+        assert_eq!(classify_port(17, 53), TrafficClass::Call);
+        assert_eq!(classify_port(6, 53), TrafficClass::Call);
+        assert_eq!(classify_port(1, 0), TrafficClass::Call);
+        assert_eq!(classify_port(17, 30000), TrafficClass::Call);
+    }
+
+    #[test]
+    fn pcq_bulk_fair_between_clients() {
+        use std::net::Ipv4Addr;
+        let a = Ipv4Addr::new(192,168,50,10);
+        let b = Ipv4Addr::new(192,168,50,11);
+        let t0 = Instant::now();
+        // Config lama tanpa pcq_enabled = true.
+        let legacy: QueueTree = serde_json::from_str(
+            r#"{"enabled":true,"total_kbps":8000,"call_share_pct":25,"game_share_pct":25,"browsing_share_pct":20,"youtube_share_pct":20,"download_share_pct":10}"#).unwrap();
+        assert!(legacy.pcq_enabled);
+        // Dua klien youtube: A banjir sampai ditahan, B tetap lolos.
+        let mut q = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        assert!(q.allow_client(TrafficClass::Youtube, 1500, t0, Some(b)));
+        let mut a_held = false;
+        for _ in 0..200 {
+            if !q.allow_client(TrafficClass::Youtube, 1500, t0, Some(a)) { a_held = true; }
+        }
+        assert!(a_held);
+        assert!(q.allow_client(TrafficClass::Youtube, 1500, t0, Some(b)));
+        // Sendirian pinjam di atas jaminan: burst > cap PCQ.
+        let mut solo = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        let mut passed = 0usize;
+        for _ in 0..200 {
+            if solo.allow_client(TrafficClass::Youtube, 1500, t0, Some(a)) { passed += 1500; }
+        }
+        assert!(passed > 6144, "passed={passed}");
+        // Game dua klien bebas PCQ: paket kecil prioritas lolos.
+        let mut g = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        for _ in 0..50 {
+            assert!(g.allow_client(TrafficClass::Game, 300, t0, Some(a)));
+            assert!(g.allow_client(TrafficClass::Game, 300, t0, Some(b)));
+        }
+        // pcq_enabled=false: perilaku lama, A banjir tidak
+        // menahan B lewat sub-bucket (B lolos jaminan kelas
+        // sesudah refill singkat sama seperti tanpa PCQ).
+        let mut off_cfg = shares_25_25_20_20_10(8000);
+        off_cfg.pcq_enabled = false;
+        let mut off = QueueTreeLimiter::new(off_cfg);
+        assert!(off.allow_client(TrafficClass::Youtube, 1500, t0, Some(b)));
+        for _ in 0..200 { let _ = off.allow_client(TrafficClass::Youtube, 1500, t0, Some(a)); }
+        assert!(off.allow_client(TrafficClass::Youtube, 1500,
+            t0 + Duration::from_millis(500), Some(b)));
     }
 
     #[test]
@@ -575,6 +736,7 @@ mod tests {
             browsing_share_pct: 20,
             youtube_share_pct: 20,
             download_share_pct: 10,
+            pcq_enabled: true,
         }
     }
 

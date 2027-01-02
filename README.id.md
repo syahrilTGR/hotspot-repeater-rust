@@ -12,7 +12,7 @@ dan autostart.
 [![Lisensi: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#syarat)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Rilis](https://img.shields.io/badge/release-v0.10.2-green.svg)](CHANGELOG.md)
+[![Rilis](https://img.shields.io/badge/release-v0.11.0-green.svg)](CHANGELOG.md)
 
 [English](README.md) · **Bahasa Indonesia**
 
@@ -75,8 +75,10 @@ jadi jalan baik di hardware lama dengan driver GPU tua.
   Valorant/PUBG 7000-8000 dan Steam 27015-27036, torrent), domain game
   (Mobile Legends, PUBG, Free Fire, Valorant, ...), pola flow UDP paket
   kecil berkelanjutan, dan ukuran
-  flow (flow browsing lewat 4 MiB menjadi unduhan). Checkbox
-  Pengaturan + total kbps, atau API lokal; berlaku live.
+  flow (flow browsing lewat 4 MiB menjadi unduhan). PCQ membagi rata
+  jaminan browsing/YouTube/unduhan antar klien aktif di kelas itu
+  (toggle Pengaturan/API, bawaan nyala). Checkbox Pengaturan +
+  total kbps, atau API lokal; berlaku live.
 - **Normalisasi TTL** — paket NAT keluar ber-TTL 128, nilai bawaan
   host Windows sendiri, bukan TTL asli tiap klien (Android/Linux 64,
   Windows 128). Opsi di Pengaturan, bawaan nyala, Mode Router,

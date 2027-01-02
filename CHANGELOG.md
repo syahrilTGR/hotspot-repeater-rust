@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2027-01-02
+
+### Added
+
+- PCQ-style fairness inside bulk queue classes: browsing,
+  YouTube, and download guarantees are split equally among
+  active clients in that class (toggle in Settings and the
+  local API, on by default for existing configs; call/game
+  are exempt, a lone client still borrows the full total).
+- Mobile Legends game ports (community list) join the game
+  class; ICMP and external DNS get call priority.
+
 ## [0.10.1] - 2027-01-02
 
 ### Changed
