@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.10.1] - 2027-01-02
+
+### Changed
+
+- Queue tree policer refined for game ping under load: token
+  bucket burst shrinks from 250 ms to 50 ms of rate (clamped
+  6-64 KiB), small call/game packets (<= 512 bytes) always pass
+  while parent debt stays within one full parent bucket, and
+  bulk classes drop earlier when borrowing (YouTube reserve
+  0.30 -> 0.40, download 0.45 -> 0.60; small download ACKs
+  keep the old 0.45 reserve so TCP does not collapse).
+
 ## [0.10.0] - 2027-01-02
 
 ### Added

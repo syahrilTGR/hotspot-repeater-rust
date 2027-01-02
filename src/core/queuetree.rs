@@ -53,8 +53,8 @@ impl TrafficClass {
             TrafficClass::Call => 0.0,
             TrafficClass::Game => 0.05,
             TrafficClass::Browsing => 0.15,
-            TrafficClass::Youtube => 0.30,
-            TrafficClass::Download => 0.45,
+            TrafficClass::Youtube => 0.40,
+            TrafficClass::Download => 0.60,
         }
     }
 }
@@ -345,7 +345,11 @@ impl QueueTreeLimiter {
         self.config
     }
     fn capacity(rate_bytes: f64) -> f64 {
-        (rate_bytes * 0.25).clamp(4096.0, 262144.0)
+        // Burst 50 ms (di bawah default MikroTik HTB 100 ms):
+        // bottleneck radio tunggal + upstream voucher, burst
+        // besar mengisi buffer radio dan paket game kecil
+        // antre di belakangnya. Lantai 6 KiB >= 4 paket MTU.
+        (rate_bytes * 0.05).clamp(6144.0, 65536.0)
     }
     /// Paket `len` byte kelas `class` boleh lewat?
     /// Jaminan kelas selalu boleh (parent boleh utang),
@@ -383,9 +387,30 @@ impl QueueTreeLimiter {
             self.parent.as_mut().unwrap().tokens -= len;
             return true;
         }
+        // Prioritas paket kecil call/game: selalu lolos
+        // selama utang parent belum sedalam satu bucket
+        // parent penuh. Paket besar kelas yang sama tetap
+        // jalur normal di bawah.
+        if matches!(class, TrafficClass::Call | TrafficClass::Game) && len <= 512.0 {
+            let parent = self.parent.as_mut().unwrap();
+            if parent.tokens - len >= -parent_cap {
+                parent.tokens -= len;
+                bucket.tokens -= len;
+                return true;
+            }
+            return false;
+        }
         // Pinjam surplus: parent harus tetap menyisakan
         // cadangan untuk kelas berprioritas lebih tinggi.
-        let reserve = parent_cap * class.borrow_reserve();
+        // Paket download kecil (ACK) boleh sampai cadangan
+        // lama 0,45 agar TCP tidak kolaps; paket penuh
+        // ditolak lebih awal (cadangan 0,60).
+        let reserve_frac = if class == TrafficClass::Download && len <= 200.0 {
+            0.45
+        } else {
+            class.borrow_reserve()
+        };
+        let reserve = parent_cap * reserve_frac;
         let parent = self.parent.as_mut().unwrap();
         if parent.tokens - len >= reserve {
             parent.tokens -= len;
@@ -487,8 +512,11 @@ mod tests {
                 first += 1000;
             }
         }
-        // Burst awal jauh di atas jaminan sesaat (15% cap).
-        assert!(first >= 12000, "first={first}");
+        // Burst awal = bucket jaminan lantai 6 KiB (burst
+        // 50 ms sejak desain policer 2 Jan 2027, sebelumnya
+        // 0,25 detik); pinjaman sesudahnya dibatasi
+        // cadangan download 0,60 parent.
+        assert!(first >= 6000, "first={first}");
         let t1 = t0 + Duration::from_secs(1);
         let mut second = 0usize;
         for _ in 0..200 {
@@ -496,7 +524,7 @@ mod tests {
                 second += 1000;
             }
         }
-        assert!(second >= 12000, "second={second}");
+        assert!(second >= 6000, "second={second}");
     }
 
     #[test]
@@ -536,6 +564,83 @@ mod tests {
         q.set_config(enabled(10000));
         assert_eq!(q.counters()[TrafficClass::Download.index()], dl);
         assert!(q.enabled());
+    }
+
+    fn shares_25_25_20_20_10(total_kbps: u32) -> QueueTree {
+        QueueTree {
+            enabled: true,
+            total_kbps,
+            call_share_pct: 25,
+            game_share_pct: 25,
+            browsing_share_pct: 20,
+            youtube_share_pct: 20,
+            download_share_pct: 10,
+        }
+    }
+
+    #[test]
+    fn burst_parent_50ms_at_8000kbps() {
+        // Bucket parent 50 ms dari 8000 kbps = 50 KB, bukan
+        // 250 KB (0,25 detik) seperti sebelumnya.
+        assert_eq!(QueueTreeLimiter::capacity(1_000_000.0), 50_000.0);
+        assert_eq!(QueueTreeLimiter::capacity(1.0), 6144.0);
+        assert_eq!(QueueTreeLimiter::capacity(100_000_000.0), 65536.0);
+        let mut q = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        let t0 = Instant::now();
+        let mut passed = 0usize;
+        for _ in 0..200 {
+            if q.allow(TrafficClass::Download, 1500, t0) {
+                passed += 1500;
+            }
+        }
+        assert!(passed > 0 && passed <= 50_000 + 1500, "passed={passed}");
+    }
+
+    #[test]
+    fn small_game_packet_priority_over_parent_debt() {
+        let mut q = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        let t0 = Instant::now();
+        assert!(q.allow(TrafficClass::Game, 100, t0));
+        assert!(q.allow(TrafficClass::Call, 100, t0));
+        assert!(q.allow(TrafficClass::Browsing, 100, t0));
+        // Parent utang dalam, bucket kelas kosong: paket game
+        // kecil tetap lolos, paket game besar tidak prioritas.
+        q.parent.as_mut().unwrap().tokens = -40_000.0;
+        for class in [TrafficClass::Game, TrafficClass::Call, TrafficClass::Browsing] {
+            q.classes[class.index()].as_mut().unwrap().tokens = 0.0;
+        }
+        assert!(q.allow(TrafficClass::Game, 300, t0));
+        assert!(!q.allow(TrafficClass::Game, 1500, t0));
+        assert!(q.allow(TrafficClass::Call, 512, t0));
+        assert!(!q.allow(TrafficClass::Browsing, 300, t0));
+    }
+
+    #[test]
+    fn small_game_flood_held_at_parent_debt_floor() {
+        let mut q = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        let t0 = Instant::now();
+        assert!(q.allow(TrafficClass::Game, 100, t0));
+        q.parent.as_mut().unwrap().tokens = -49_000.0;
+        q.classes[TrafficClass::Game.index()].as_mut().unwrap().tokens = 0.0;
+        // Lantai utang = -parent_cap (-50_000): satu paket
+        // 512 lolos, berikutnya ditahan.
+        assert!(q.allow(TrafficClass::Game, 512, t0));
+        assert!(!q.allow(TrafficClass::Game, 512, t0));
+    }
+
+    #[test]
+    fn download_full_packet_early_drop_small_ack_passes() {
+        assert_eq!(TrafficClass::Youtube.borrow_reserve(), 0.40);
+        assert_eq!(TrafficClass::Download.borrow_reserve(), 0.60);
+        let mut q = QueueTreeLimiter::new(shares_25_25_20_20_10(8000));
+        let t0 = Instant::now();
+        assert!(q.allow(TrafficClass::Download, 100, t0));
+        // Token parent sama: paket penuh ditolak lebih awal
+        // (cadangan 0,60), ACK kecil boleh sampai 0,45.
+        q.parent.as_mut().unwrap().tokens = 31_000.0;
+        q.classes[TrafficClass::Download.index()].as_mut().unwrap().tokens = 0.0;
+        assert!(!q.allow(TrafficClass::Download, 1500, t0));
+        assert!(q.allow(TrafficClass::Download, 100, t0));
     }
 
     #[test]
