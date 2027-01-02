@@ -18,6 +18,7 @@ pub mod qr;
 pub mod queuetree;
 pub mod router;
 pub mod schedule;
+pub mod traffic;
 pub mod service_mode;
 // Pemakai usage adalah service Windows; di Linux hanya tesnya.
 #[allow(dead_code)]

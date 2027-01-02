@@ -4,6 +4,17 @@ All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2027-01-02
+
+### Added
+
+- Real-time traffic view: a Traffic button on the main window
+  opens a dialog with a 60-second download/upload graph, live
+  rates per queue class (call/game/browsing/YouTube/download,
+  with cumulative held bytes) and per connected client. While
+  the dialog is open the GUI refreshes its snapshot every
+  second instead of every five.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added

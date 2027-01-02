@@ -25,7 +25,8 @@ use crate::core::schedule::{
 };
 use crate::core::i18n::{strings, Strings};
 use crate::core::portal::{voucher_code_mask, voucher_field_replacement};
-use crate::core::queuetree::QueueTree;
+use crate::core::queuetree::{QueueTree, TrafficClass};
+use crate::core::traffic::{format_rate, TrafficSampler};
 use crate::core::ytlimit::YoutubeLimit;
 use crate::core::state::{
     message_time_label, start_stop_locked, validate_form, AppPaths, Logger, REFRESH_SECS,
@@ -50,8 +51,9 @@ use windows::Win32::Foundation::{
     COLORREF, GetLastError, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, DrawTextW, GetDC, GetSysColor, GetSysColorBrush, InvalidateRect,
-    RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    BeginPaint, CreateFontW, CreatePen, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    GetSysColor, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx, RedrawWindow, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, PAINTSTRUCT, PS_SOLID,
     CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
     DEFAULT_CHARSET, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, HFONT, OUT_DEFAULT_PRECIS,
     RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
@@ -97,6 +99,8 @@ pub const WINDOW_TITLE: &str = "Hotspot Repeater Rust";
 const CLASS_NAME: &str = "HotspotRepeaterMainWindow";
 const SETTINGS_CLASS_NAME: &str = "HotspotRepeaterSettingsWindow";
 const HISTORY_CLASS_NAME: &str = "HotspotRepeaterHistoryWindow";
+const TRAFFIC_CLASS_NAME: &str = "HotspotRepeaterTrafficWindow";
+const TRAFFIC_GRAPH_CLASS_NAME: &str = "HotspotRepeaterTrafficGraph";
 
 /// Worker/tray -> UI: ada snapshot/kejadian tray di channel.
 const WM_APP_WAKE: u32 = WM_APP + 10;
@@ -206,6 +210,10 @@ const IDC_QUEUE_SHARE_BROWSE: i32 = 1083;
 const IDC_QUEUE_SHARE_YT: i32 = 1084;
 const IDC_QUEUE_SHARE_DL: i32 = 1085;
 const IDC_MESSAGE_TIME: i32 = 1086;
+const IDC_TRAFFIC: i32 = 1087;
+const IDC_TRAFFIC_CLOSE: i32 = 1088;
+const IDC_TRAFFIC_CLASSES: i32 = 1089;
+const IDC_TRAFFIC_CLIENTS: i32 = 1090;
 const IDC_SEPARATOR: i32 = -1;
 
 thread_local! {
@@ -290,6 +298,9 @@ enum Command {
     SetDnsMode(DnsMode, std::net::Ipv4Addr),
     SetNightSchedules(Vec<NightSchedule>),
     SetYoutubeLimits(Vec<YoutubeLimit>),
+    /// Minta snapshot sekarang (dialog Traffic terbuka:
+    /// refresh 1 detik, bukan berkala 5 detik).
+    RefreshSnapshot,
     Shutdown,
 }
 
@@ -431,6 +442,10 @@ fn worker_loop(
             Ok(Command::SetYoutubeLimits(limits)) => {
                 service.set_youtube_limits(limits);
                 send_snapshot(&mut service);
+            }
+            Ok(Command::RefreshSnapshot) => {
+                send_snapshot(&mut service);
+                last_refresh = Instant::now();
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -716,6 +731,10 @@ fn remote_worker_loop(
                 send_snapshot(None);
                 last_refresh = Instant::now();
             }
+            Ok(Command::RefreshSnapshot) => {
+                send_snapshot(None);
+                last_refresh = Instant::now();
+            }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -834,6 +853,14 @@ struct Controls {
     history_daily_label: HWND,
     history_daily_list: HWND,
     history_close: HWND,
+    traffic_btn: HWND,
+    traffic_total: HWND,
+    traffic_graph: HWND,
+    traffic_classes_label: HWND,
+    traffic_classes_list: HWND,
+    traffic_clients_label: HWND,
+    traffic_clients_list: HWND,
+    traffic_close: HWND,
     footer: HWND,
 }
 
@@ -946,11 +973,19 @@ impl Controls {
             history_daily_label: n,
             history_daily_list: n,
             history_close: n,
+            traffic_btn: n,
+            traffic_total: n,
+            traffic_graph: n,
+            traffic_classes_label: n,
+            traffic_classes_list: n,
+            traffic_clients_label: n,
+            traffic_clients_list: n,
+            traffic_close: n,
             footer: n,
         }
     }
 
-    fn all(&self) -> [HWND; 106] {
+    fn all(&self) -> [HWND; 114] {
         [
             self.heading,
             self.subtitle,
@@ -1057,6 +1092,14 @@ impl Controls {
             self.history_daily_label,
             self.history_daily_list,
             self.history_close,
+            self.traffic_btn,
+            self.traffic_total,
+            self.traffic_graph,
+            self.traffic_classes_label,
+            self.traffic_classes_list,
+            self.traffic_clients_label,
+            self.traffic_clients_list,
+            self.traffic_close,
             self.footer,
         ]
     }
@@ -1167,6 +1210,13 @@ struct App {
     history_hwnd: HWND,
     /// Rentang dialog Riwayat: 0 Hari, 1 Minggu, 2 Bulan,
     /// 3 Custom (tanggal Dari/Sampai).
+    traffic_hwnd: HWND,
+    /// Dialog Traffic sedang tampil: snapshot diminta tiap
+    /// detik (timer GUI) selama ini true.
+    traffic_open: bool,
+    traffic_sampler: TrafficSampler,
+    traffic_epoch: Instant,
+    traffic_rows_shown: Vec<Vec<String>>,
     history_range: i32,
     /// Picker tanggal Custom sudah diberi default sekali.
     history_dates_set: bool,
@@ -1338,6 +1388,11 @@ impl App {
             hwnd: null_hwnd(),
             settings_hwnd: null_hwnd(),
             history_hwnd: null_hwnd(),
+            traffic_hwnd: null_hwnd(),
+            traffic_open: false,
+            traffic_sampler: TrafficSampler::new(),
+            traffic_epoch: Instant::now(),
+            traffic_rows_shown: Vec::new(),
             history_range: 1,
             history_dates_set: false,
             controls: Controls::new(),
@@ -1993,6 +2048,138 @@ impl App {
         repaint_all(self.history_hwnd);
     }
 
+    /// Tombol Traffic: tampilkan dialog, mulai refresh
+    /// snapshot 1 detik selama terbuka.
+    fn show_traffic(&mut self) {
+        let t = self.t();
+        set_text(
+            self.traffic_hwnd,
+            &format!("{} \u{2014} {}", t.traffic_title, WINDOW_TITLE),
+        );
+        self.traffic_open = true;
+        self.traffic_rows_shown.clear();
+        self.layout_traffic();
+        self.fill_traffic();
+        unsafe {
+            let _ = ShowWindow(self.traffic_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.traffic_hwnd);
+        }
+        let _ = self.cmd_tx.send(Command::RefreshSnapshot);
+        repaint_all(self.traffic_hwnd);
+    }
+
+    fn hide_traffic(&mut self) {
+        self.traffic_open = false;
+        unsafe {
+            let _ = ShowWindow(self.traffic_hwnd, SW_HIDE);
+        }
+    }
+
+    /// Isi dialog Traffic dari sampel terakhir sampler:
+    /// total, grafik (invalidate), tabel per kelas queue
+    /// (laju + byte ditahan kumulatif), tabel per klien.
+    fn fill_traffic(&mut self) {
+        if !self.controls_created || self.traffic_hwnd.0.is_null() {
+            return;
+        }
+        let decimal = match self.language {
+            Language::Id => ',',
+            Language::En => '.',
+        };
+        let sample = self.traffic_sampler.last().clone();
+        let counters = self.snapshot.queue_counters;
+        let c = self.controls;
+        set_text(
+            c.traffic_total,
+            &format!(
+                "\u{2193} {}   \u{2191} {}",
+                format_rate(sample.total.down_bps, decimal),
+                format_rate(sample.total.up_bps, decimal),
+            ),
+        );
+        let class_name = |class: TrafficClass| match (class, self.language) {
+            (TrafficClass::Call, _) => "Call",
+            (TrafficClass::Game, _) => "Game",
+            (TrafficClass::Browsing, _) => "Browsing",
+            (TrafficClass::Youtube, _) => "YouTube",
+            (TrafficClass::Download, Language::Id) => "Unduhan",
+            (TrafficClass::Download, Language::En) => "Download",
+        };
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for class in TrafficClass::ALL {
+            let i = class.index();
+            let held = counters.upload[i].held_bytes
+                + counters.download[i].held_bytes;
+            rows.push(vec![
+                class_name(class).to_string(),
+                format_rate(sample.classes[i].down_bps, decimal),
+                format_rate(sample.classes[i].up_bps, decimal),
+                format_bytes(held, decimal),
+            ]);
+        }
+        for client in &sample.clients {
+            rows.push(vec![
+                client.name.clone(),
+                client.ip.clone(),
+                format_rate(client.rate.down_bps, decimal),
+                format_rate(client.rate.up_bps, decimal),
+            ]);
+        }
+        if rows != self.traffic_rows_shown {
+            self.traffic_rows_shown = rows.clone();
+            for list in [c.traffic_classes_list, c.traffic_clients_list] {
+                unsafe {
+                    SendMessageW(list, LVM_DELETEALLITEMS, None, None);
+                }
+            }
+            for (row, cells) in rows.iter().take(5).enumerate() {
+                insert_list_row(c.traffic_classes_list, row as i32, cells);
+            }
+            for (row, cells) in rows.iter().skip(5).enumerate() {
+                insert_list_row(c.traffic_clients_list, row as i32, cells);
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(c.traffic_graph), None, true);
+        }
+    }
+
+    /// Tata letak dialog Traffic: total, grafik, tabel kelas,
+    /// tabel klien menyerap sisa, tombol Tutup kanan bawah.
+    fn layout_traffic(&mut self) {
+        if !self.controls_created || self.traffic_hwnd.0.is_null() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(self.traffic_hwnd, &mut rect) }.is_err() {
+            return;
+        }
+        let dpi = self.dpi;
+        let s = |v: i32| scale(v, dpi);
+        let c = self.controls;
+        let margin = s(12);
+        let x = margin;
+        let w = (rect.right - rect.left - margin * 2).max(s(200));
+        let client_h = rect.bottom - rect.top;
+        let mut y = s(12);
+        move_window(c.traffic_total, x, y, w, s(22), true);
+        y += s(22) + s(6);
+        move_window(c.traffic_graph, x, y, w, s(110), true);
+        y += s(110) + s(10);
+        move_window(c.traffic_classes_label, x, y, w, s(18), true);
+        y += s(18) + s(4);
+        move_window(c.traffic_classes_list, x, y, w, s(118), true);
+        y += s(118) + s(10);
+        move_window(c.traffic_clients_label, x, y, w, s(18), true);
+        y += s(18) + s(4);
+        let close_h = s(30);
+        let clients_h = (client_h - y - close_h - s(20)).max(s(60));
+        move_window(c.traffic_clients_list, x, y, w, clients_h, true);
+        y += clients_h + s(8);
+        move_window(c.traffic_close, x + w - s(110), y, s(110), close_h, true);
+        size_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, w, dpi);
+    }
+
     fn save_config(&mut self) {
         let autostart = self.snapshot.autostart_installed.unwrap_or(false);
         self.save_config_with_autostart(autostart);
@@ -2610,6 +2797,12 @@ impl App {
                     let first = !self.have_snapshot;
                     self.have_snapshot = true;
                     self.recovering = snapshot.recovering;
+                    let now = self.traffic_epoch.elapsed().as_secs_f64();
+                    self.traffic_sampler.sample(
+                        now,
+                        &snapshot.queue_counters,
+                        &snapshot.clients,
+                    );
                     self.snapshot = snapshot;
                     if first && self.pending_auto_start {
                         self.pending_auto_start = false;
@@ -2661,6 +2854,8 @@ impl App {
             unsafe {
                 let _ = ShowWindow(self.settings_hwnd, SW_HIDE);
                 let _ = ShowWindow(self.history_hwnd, SW_HIDE);
+                self.traffic_open = false;
+                let _ = ShowWindow(self.traffic_hwnd, SW_HIDE);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         } else {
@@ -2887,6 +3082,52 @@ fn set_history_columns(devices: HWND, daily: HWND, t: &Strings) {
     );
 }
 
+/// Header kolom dialog Traffic: per kelas + per klien,
+/// laju rata kanan.
+fn set_traffic_columns(classes: HWND, clients: HWND, t: &Strings) {
+    set_list_columns(
+        classes,
+        &[
+            (t.history_col_device, false),
+            ("\u{2193} Download", true),
+            ("\u{2191} Upload", true),
+            (t.traffic_held, true),
+        ],
+    );
+    set_list_columns(
+        clients,
+        &[
+            (t.col_name, false),
+            ("IP", false),
+            ("\u{2193} Download", true),
+            ("\u{2191} Upload", true),
+        ],
+    );
+}
+
+fn size_traffic_columns(classes: HWND, clients: HWND, total_w: i32, dpi: u32) {
+    let s = |v: i32| scale(v, dpi);
+    let num = s(110);
+    let class_name = (total_w - num * 3 - s(4)).max(s(90));
+    let ip = s(98);
+    let client_name = (total_w - ip - num * 2 - s(4)).max(s(90));
+    for (hwnd, widths) in [
+        (classes, [class_name, num, num, num]),
+        (clients, [client_name, ip, num, num]),
+    ] {
+        for (i, cx) in widths.iter().enumerate() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(*cx as isize)),
+                );
+            }
+        }
+    }
+}
+
 fn set_list_columns(hwnd: HWND, headers: &[(&str, bool)]) {
     for (i, (text, right)) in headers.iter().enumerate() {
         let mut text_w = wide(text);
@@ -3057,6 +3298,18 @@ impl App {
         font: HFONT,
     ) -> Result<HWND, String> {
         self.create_control_in(self.history_hwnd, class, text, style, id, font)
+    }
+
+    /// Kontrol di dialog Traffic real-time.
+    fn create_traffic(
+        &self,
+        class: &str,
+        text: &str,
+        style: u32,
+        id: i32,
+        font: HFONT,
+    ) -> Result<HWND, String> {
+        self.create_control_in(self.traffic_hwnd, class, text, style, id, font)
     }
 
     fn create_control_in(
@@ -3296,6 +3549,79 @@ impl App {
         .map_err(|e| format!("CreateWindowExW dialog Riwayat gagal: {e}"))
     }
 
+    /// Jendela dialog Traffic real-time: owned main,
+    /// tersembunyi sampai tombol Traffic ditekan. Isinya
+    /// diperbarui tiap snapshot (1 detik selama terbuka).
+    fn create_traffic_window(&mut self, owner: HWND) -> Result<HWND, String> {
+        let hmodule = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let hinstance = windows::Win32::Foundation::HINSTANCE(hmodule.0);
+        let icon = unsafe {
+            LoadIconW(Some(hinstance), PCWSTR(1usize as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        }
+        .unwrap_or(HICON(std::ptr::null_mut()));
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
+            .unwrap_or(HCURSOR(std::ptr::null_mut()));
+        for (name, proc) in [
+            (TRAFFIC_CLASS_NAME, traffic_wnd_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
+            (TRAFFIC_GRAPH_CLASS_NAME, traffic_graph_wnd_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
+        ] {
+            let class_name = wide(name);
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(proc),
+                hInstance: hinstance,
+                hIcon: icon,
+                hCursor: cursor,
+                hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                hIconSm: icon,
+                ..Default::default()
+            };
+            if unsafe { RegisterClassExW(&class) } == 0 {
+                let code = unsafe { GetLastError() }.0;
+                if code != 1410 {
+                    return Err(format!(
+                        "RegisterClassExW dialog Traffic gagal, kode Windows {code}"
+                    ));
+                }
+            }
+        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale(640, self.dpi),
+            bottom: scale(560, self.dpi),
+        };
+        unsafe {
+            let _ =
+                AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), self.dpi);
+        }
+        let title = wide(&format!("{} \u{2014} {}", self.t().traffic_title, WINDOW_TITLE));
+        let class_name = wide(TRAFFIC_CLASS_NAME);
+        let app_ptr = self as *mut App as *const core::ffi::c_void;
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                160,
+                40,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                Some(owner),
+                None,
+                Some(hinstance),
+                Some(app_ptr),
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW dialog Traffic gagal: {e}"))
+    }
+
     /// WM_CREATE: buat semua kontrol, isi nilai awal dari config,
     /// layout, timer jaring pengaman, lalu proses channel yang
     /// mungkin sudah terisi sebelum jendela ada.
@@ -3306,6 +3632,7 @@ impl App {
         self.recreate_fonts();
         self.settings_hwnd = self.create_settings_window(hwnd)?;
         self.history_hwnd = self.create_history_window(hwnd)?;
+        self.traffic_hwnd = self.create_traffic_window(hwnd)?;
 
         let child = (WS_CHILD | WS_VISIBLE).0;
         let tab = WS_TABSTOP.0;
@@ -3528,6 +3855,8 @@ impl App {
         c.qr_btn = self.create_control("BUTTON", t.qr_button, child | tab, IDC_QR, f)?;
         c.history_btn = self.create_control(
             "BUTTON", t.history_button, child | tab, IDC_HISTORY, f)?;
+        c.traffic_btn = self.create_control(
+            "BUTTON", t.traffic_button, child | tab, IDC_TRAFFIC, f)?;
         c.settings_btn =
             self.create_control("BUTTON", t.settings, child | tab, IDC_SETTINGS, f)?;
         c.settings_close =
@@ -3765,6 +4094,39 @@ impl App {
         set_history_columns(c.history_devices_list, c.history_daily_list, &t);
         c.history_close = self.create_history(
             "BUTTON", t.close, child | tab, IDC_HISTORY_CLOSE, f)?;
+        // Dialog Traffic: label total, grafik GDI 60 detik,
+        // tabel per kelas queue, tabel per klien.
+        c.traffic_total = self.create_traffic(
+            "STATIC", "", child | SS_NOPREFIX, -1, self.font_bold)?;
+        c.traffic_graph = self.create_traffic(
+            TRAFFIC_GRAPH_CLASS_NAME, "", child | border, -1, f)?;
+        c.traffic_classes_label = self.create_traffic(
+            "STATIC", t.traffic_classes, child | SS_NOPREFIX, -1, f)?;
+        c.traffic_classes_list = self.create_traffic(
+            "SysListView32", "",
+            child | tab | border | vscroll | LVS_REPORT
+                | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            IDC_TRAFFIC_CLASSES, f)?;
+        c.traffic_clients_label = self.create_traffic(
+            "STATIC", t.traffic_clients, child | SS_NOPREFIX, -1, f)?;
+        c.traffic_clients_list = self.create_traffic(
+            "SysListView32", "",
+            child | tab | border | vscroll | LVS_REPORT
+                | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            IDC_TRAFFIC_CLIENTS, f)?;
+        for list in [c.traffic_classes_list, c.traffic_clients_list] {
+            unsafe {
+                SendMessageW(
+                    list,
+                    LVM_SETEXTENDEDLISTVIEWSTYLE,
+                    Some(WPARAM(LVS_EX_FULLROWSELECT as usize)),
+                    Some(LPARAM(LVS_EX_FULLROWSELECT as isize)),
+                );
+            }
+        }
+        set_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, &t);
+        c.traffic_close = self.create_traffic(
+            "BUTTON", t.close, child | tab, IDC_TRAFFIC_CLOSE, f)?;
         self.controls = c;
         self.controls_created = true;
 
@@ -3922,13 +4284,12 @@ impl App {
         );
         y += s(42) + s(8);
 
-        let button_w = s(100);
-        let gap = s(8);
-        move_window(c.start, x, y, button_w, s(30), true);
-        move_window(c.stop, x + button_w + gap, y, button_w, s(30), true);
-        move_window(c.qr_btn, x + (button_w + gap) * 2, y, button_w, s(30), true);
-        move_window(c.history_btn, x + (button_w + gap) * 3, y, button_w, s(30), true);
-        move_window(c.settings_btn, x + (button_w + gap) * 4, y, button_w, s(30), true);
+        let gap = s(6);
+        let button_w = ((w - gap * 5) / 6).max(s(64));
+        for (i, btn) in [c.start, c.stop, c.qr_btn, c.history_btn, c.traffic_btn, c.settings_btn]
+            .into_iter().enumerate() {
+            move_window(btn, x + (button_w + gap) * i as i32, y, button_w, s(30), true);
+        }
         y += s(30);
         move_window(c.separator_clients, x, y + s(4), w, s(2), true);
         y += s(10);
@@ -4902,6 +5263,9 @@ impl App {
             repaint_all(self.hwnd);
             repaint_all(self.settings_hwnd);
         }
+        if self.traffic_open {
+            self.fill_traffic();
+        }
     }
 
     /// Tata letak dialog Riwayat: label + tabel per perangkat,
@@ -5027,6 +5391,16 @@ impl App {
         set_text(c.history_devices_label, t.history_devices);
         set_text(c.history_daily_label, t.history_daily);
         set_text(c.history_close, t.close);
+        set_text(c.traffic_btn, t.traffic_button);
+        set_text(c.traffic_classes_label, t.traffic_classes);
+        set_text(c.traffic_clients_label, t.traffic_clients);
+        set_text(c.traffic_close, t.close);
+        set_traffic_columns(c.traffic_classes_list, c.traffic_clients_list, &t);
+        set_text(
+            self.traffic_hwnd,
+            &format!("{} \u{2014} {}", t.traffic_title, WINDOW_TITLE),
+        );
+        self.traffic_rows_shown.clear();
         set_history_columns(c.history_devices_list, c.history_daily_list, &t);
         set_text(
             self.history_hwnd,
@@ -5049,10 +5423,12 @@ impl App {
         self.layout();
         self.layout_settings();
         self.layout_history();
+        self.layout_traffic();
         self.refresh_ui();
         repaint_all(self.hwnd);
         repaint_all(self.settings_hwnd);
         repaint_all(self.history_hwnd);
+        repaint_all(self.traffic_hwnd);
     }
 
     /// WM_COMMAND dari kontrol anak.
@@ -5320,6 +5696,8 @@ impl App {
                 show_qr_window(self.hwnd, &self.ssid, &self.passphrase, self.t().qr_title, self.dpi);
             }
             (IDC_HISTORY, BN_CLICKED) => self.show_usage_history(),
+            (IDC_TRAFFIC, BN_CLICKED) => self.show_traffic(),
+            (IDC_TRAFFIC_CLOSE, BN_CLICKED) => self.hide_traffic(),
             (IDC_HISTORY_RANGE_DAY, BN_CLICKED) => {
                 self.history_range = 0;
                 self.fill_usage_history();
@@ -5541,6 +5919,123 @@ unsafe extern "system" fn history_wnd_proc(
     }
 }
 
+/// Wndproc dialog Traffic: tutup hanya menyembunyikan dan
+/// menghentikan refresh 1 detik.
+unsafe extern "system" fn traffic_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = lparam.0 as *const CREATESTRUCTW;
+        if !create.is_null() {
+            let app_ptr = unsafe { (*create).lpCreateParams };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+            }
+        }
+        return LRESULT(1);
+    }
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if app_ptr == 0 {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let app = unsafe { &mut *(app_ptr as *mut App) };
+    match msg {
+        WM_CLOSE => {
+            app.hide_traffic();
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            app.layout_traffic();
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            let code = ((wparam.0 >> 16) & 0xffff) as u32;
+            if id != 1 && id != 2 {
+                app.on_command(id, code);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT);
+                LRESULT(GetSysColorBrush(COLOR_BTNFACE).0 as isize)
+            }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Grafik traffic 60 detik: garis download (biru) dan upload
+/// (hijau) dari riwayat sampler, skala otomatis ke puncak
+/// jendela. Digambar GDI, tanpa OpenGL (driver tua target).
+unsafe extern "system" fn traffic_graph_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    const WM_PAINT: u32 = 0x000F;
+    if msg != WM_PAINT {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // App diambil dari userdata dialog induknya.
+    let parent = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd)
+    };
+    let app_ptr = parent
+        .map(|p| unsafe { GetWindowLongPtrW(p, GWLP_USERDATA) })
+        .unwrap_or(0);
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+    unsafe {
+        let _ = FillRect(hdc, &rect, GetSysColorBrush(COLOR_WINDOW));
+    }
+    if app_ptr != 0 && rect.right > rect.left + 4 && rect.bottom > rect.top + 4 {
+        let app = unsafe { &*(app_ptr as *const App) };
+        let history = app.traffic_sampler.history();
+        let peak = history
+            .iter()
+            .map(|r| r.down_bps.max(r.up_bps))
+            .fold(0.0_f64, f64::max)
+            .max(1_000.0);
+        let w = (rect.right - rect.left) as f64;
+        let h = (rect.bottom - rect.top) as f64;
+        for (down, color) in [(true, COLORREF(0x00C0_6000)), (false, COLORREF(0x0000_8000))] {
+            let pen = unsafe { CreatePen(PS_SOLID, 2, color) };
+            let old = unsafe { SelectObject(hdc, pen.into()) };
+            let n = history.len().max(1);
+            for (i, rate) in history.iter().enumerate() {
+                let bps = if down { rate.down_bps } else { rate.up_bps };
+                let x = rect.left + ((i as f64 + 1.0) / 60.0 * w) as i32;
+                let y = rect.bottom - 2 - ((bps / peak) * (h - 6.0)) as i32;
+                unsafe {
+                    if i == 0 {
+                        let _ = MoveToEx(hdc, x, y, None);
+                    } else {
+                        let _ = LineTo(hdc, x, y);
+                    }
+                }
+            }
+            let _ = n;
+            unsafe {
+                SelectObject(hdc, old);
+                let _ = DeleteObject(pen.into());
+            }
+        }
+    }
+    unsafe {
+        let _ = EndPaint(hwnd, &ps);
+    }
+    LRESULT(0)
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -5698,6 +6193,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             app.poll_channels();
+            if app.traffic_open {
+                let _ = app.cmd_tx.send(Command::RefreshSnapshot);
+            }
             LRESULT(0)
         }
         WM_APP_WAKE => {
